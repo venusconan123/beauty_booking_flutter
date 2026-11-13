@@ -21,17 +21,25 @@ void main() {
           );
         }
         expect(rows['booked']!['id'], rows['collected']!['id']);
+        expect((rows['booked']!['payment'] as Map)['status'], 'unpaid');
+        final paymentAtCompletion = rows['completed']!['payment'] as Map;
+        expect(paymentAtCompletion['status'], 'paid');
+        expect(
+          (paymentAtCompletion['receipt'] as Map)['source'],
+          'booking_completion',
+        );
+        expect(rows['collected']!['payment'], paymentAtCompletion);
         final before = DashboardStats.fromBookings([rows['completed']!]);
         final after = DashboardStats.fromBookings([rows['collected']!]);
         expect(before.completedValue, 99000);
-        expect(before.revenue, 0);
-        expect(before.outstanding, 99000);
+        expect(before.revenue, 99000);
+        expect(before.outstanding, 0);
         expect(after.completedValue, 99000);
         expect(after.revenue, 99000);
         expect(after.outstanding, 0);
         final staffBefore = StaffActivityStats([rows['completed']!]);
         final staffAfter = StaffActivityStats([rows['collected']!]);
-        expect(staffBefore.paidValue, 0);
+        expect(staffBefore.paidValue, 99000);
         expect(staffAfter.paidValue, after.revenue);
         expect(staffAfter.services.values.reduce((a, b) => a + b), 2);
         expect(
