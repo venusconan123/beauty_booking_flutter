@@ -61,7 +61,7 @@ class _RosterPageState extends State<_RosterPage> {
       child: RosterViewport(
         controls: [
           _Heading(
-            admin ? 'Bảng phân ca tháng' : 'Lịch làm cùng chi nhánh',
+            admin ? 'Phân lịch nhân viên' : 'Lịch làm cùng chi nhánh',
             admin
                 ? 'Chọn ô để phân ca • Giữ tên và tiêu đề khi cuộn'
                 : 'Chỉ xem • Liên hệ quản trị viên nếu cần điều chỉnh',
@@ -186,7 +186,7 @@ class _RosterPageState extends State<_RosterPage> {
                 OutlinedButton.icon(
                   onPressed: selected.length == 2 ? _swapSelected : null,
                   icon: const Icon(Icons.swap_horiz),
-                  label: const Text('Đổi A/B'),
+                  label: const Text('Đổi 2 ca'),
                 ),
                 if (swap.isNotEmpty)
                   ActionChip(
@@ -500,7 +500,7 @@ class _RosterPageState extends State<_RosterPage> {
                                   );
                                 }
                               },
-                              child: const Text('Giữ ca để đổi A/B'),
+                              child: const Text('Giữ ca để đổi 2 ca'),
                             ),
                         ],
                       ),

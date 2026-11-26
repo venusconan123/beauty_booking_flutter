@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
+
 import '../data/sample_salons.dart';
 import '../models/staff_access.dart';
 import '../models/monthly_roster.dart';
@@ -62,9 +63,8 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
 
   void _message(String message) {
     if (mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
     }
   }
 
@@ -88,7 +88,9 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
           _swapRows.clear();
         });
       }
-      _message('Đã lưu bảng phân ca.');
+      _message(
+        name == 'swapShiftHours' ? 'Đã đổi 2 ca.' : 'Đã lưu bảng phân ca.',
+      );
     } catch (error) {
       if (mounted && error is SchedulingRejectedException) {
         setState(() {
@@ -99,7 +101,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
           context: context,
           builder: (context) => AlertDialog(
             title: Text(
-              name == 'swapShifts'
+              name == 'swapShiftHours'
                   ? 'Không thể đổi ca'
                   : 'Không thể lưu lịch làm',
             ),
@@ -361,7 +363,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
                               if (row.status == 'scheduled')
                                 const PopupMenuItem(
                                   value: 'swap',
-                                  child: Text('Chọn đổi A/B'),
+                                  child: Text('Chọn ca để đổi'),
                                 ),
                               const PopupMenuItem(
                                 value: 'cancel',
@@ -394,6 +396,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
         ],
       ),
     );
+    if (!mounted) return;
     if (action == 'assign') {
       await _assign({rosterCellKey(person.id, date)});
     } else if (action?.startsWith('swap:') == true) {
@@ -406,7 +409,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
         }
       });
       _message(
-        'Đã chọn ${_swapRows.length}/2 ca cho đổi A/B. Có thể chuyển chi nhánh để chọn ca thứ hai.',
+        'Đã chọn ${_swapRows.length}/2 ca để đổi. Có thể chuyển chi nhánh để chọn ca thứ hai.',
       );
     } else if (action?.startsWith('cancel:') == true) {
       final row = rows.firstWhere((r) => r.id == action!.substring(7));
@@ -449,11 +452,69 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
       _message('Chọn ca của hai nhân viên khác nhau; hai ca có thể cùng ngày.');
       return;
     }
-    if (await _confirm(
-      'Đổi A/B',
-      '${_people[a.employeeId]?.name ?? a.employeeId} • ${a.dateKey} • ${a.salonId}\n↔ ${_people[b.employeeId]?.name ?? b.employeeId} • ${b.dateKey} • ${b.salonId}\n\nCó thể đổi ca cùng ngày hoặc khác ngày giữa hai nhân viên. Cả hai phải không có lịch hẹn khách còn hiệu lực trong các ngày được chọn tại mọi chi nhánh. Không được trùng ca hoặc OFF.',
-    )) {
-      await _run('swapShifts', {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        final theme = Theme.of(context);
+        return AlertDialog(
+          title: const Text('Đổi 2 ca'),
+          content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text('Hai ô sẽ hoán đổi loại ca và giờ làm.'),
+                  for (final (current, incoming) in [(a, b), (b, a)])
+                    Card.filled(
+                      margin: const EdgeInsets.only(top: 12),
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _people[current.employeeId]?.name ??
+                                  current.employeeId,
+                              style: theme.textTheme.titleMedium,
+                            ),
+                            Text(
+                              '${current.dateKey} · ${sampleSalons.where((salon) => salon.id == current.salonId).firstOrNull?.name ?? current.salonId}',
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'Hiện tại  ${current.code} · ${current.hours}',
+                            ),
+                            Text(
+                              'Sau đổi  ${incoming.code} · ${incoming.hours}',
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                color: theme.colorScheme.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Quay lại'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Xác nhận đổi ca'),
+            ),
+          ],
+        );
+      },
+    );
+    if (mounted && confirmed == true) {
+      await _run('swapShiftHours', {
         'shiftAId': a.id,
         'shiftBId': b.id,
         'revisionA': a.revision,
@@ -561,7 +622,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: widget.isAdmin
-        ? AppBar(title: const Text('Bảng phân ca tháng'))
+        ? AppBar(title: const Text('Phân lịch nhân viên'))
         : null,
     body: RosterViewport(
       controls: [
@@ -631,19 +692,19 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
                 if (_selected.length == 2)
                   OutlinedButton(
                     onPressed: _locked ? null : _swapSelected,
-                    child: const Text('Đổi hai ca đã chọn'),
+                    child: const Text('Đổi 2 ca'),
                   ),
                 if (_swapRows.isNotEmpty)
                   OutlinedButton(
                     onPressed: _swapRows.length == 2 && !_locked
                         ? () => _swap()
                         : null,
-                    child: Text('Đổi A/B (${_swapRows.length}/2)'),
+                    child: Text('Đổi 2 ca (${_swapRows.length}/2)'),
                   ),
                 if (_swapRows.isNotEmpty)
                   TextButton(
                     onPressed: _locked ? null : () => setState(_swapRows.clear),
-                    child: const Text('Bỏ A/B'),
+                    child: const Text('Bỏ ca đã chọn'),
                   ),
               ],
             ),

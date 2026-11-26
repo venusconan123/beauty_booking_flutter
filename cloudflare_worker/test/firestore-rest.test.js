@@ -11,6 +11,18 @@ test('REST wire format preserves nested values, nulls, money and timestamps', ()
   assert.equal(decoded.appointmentAt.toMillis(), data.appointmentAt.toMillis());
   assert.deepEqual({ ...decoded, appointmentAt: null }, { ...data, appointmentAt: null });
 });
+
+test('history query requests only projected fields, an employee filter and a bounded result', async () => {
+  const bodies = [];
+  const db = new RestFirestore({ projectId: 'demo-men-hair-booking', tokenProvider: async () => 'owner',
+    fetchImpl: async (_, options) => { bodies.push(JSON.parse(options.body)); return Response.json([]); } });
+  await db.collection('bookings').select('status', 'services').limit(501).where('barberId', '==', 'barber_01').get();
+  assert.deepEqual(bodies[0].structuredQuery, { from: [{ collectionId: 'bookings' }], limit: 501,
+    select: { fields: [{ fieldPath: 'status' }, { fieldPath: 'services' }] },
+    where: { fieldFilter: { field: { fieldPath: 'barberId' }, op: 'EQUAL', value: { stringValue: 'barber_01' } } } });
+  assert.throws(() => db.collection('bookings').limit(-1));
+  assert.throws(() => db.collection('bookings').select());
+});
 test('partial payment updates mask only touched fields and use server receipt timestamps', () => {
   const write = makeWrite({ name: 'projects/demo/databases/(default)/documents/bookings/one' }, {
     'payment.status': 'paid', 'payment.paidAt': primitives.FieldValue.serverTimestamp(),

@@ -9,6 +9,8 @@ rules_version = '2';
 // timestamps. Critical reservation/shift writes are backend-only. Internal
 // employee_days and schedule_operations coordinate concurrent mutations.
 // Staff read shifts only at their primary branch; no staff writes.
+// users/{uid}/read_state/notifications: optional announcementsThrough and
+// personalThrough timestamp cursors. Only the owner can read/write; no roles.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -104,6 +106,21 @@ service cloud.firestore {
       allow read: if signedIn() && request.auth.uid == userId;
       allow update: if validOwnProfileUpdate(userId) ||
           validEmailVerificationUpdate(userId);
+
+      match /read_state/{stateId} {
+        function validReadState() {
+          let data = request.resource.data;
+          return stateId == 'notifications' && data.keys().size() > 0 &&
+              data.keys().hasOnly(['announcementsThrough', 'personalThrough']) &&
+              (!('announcementsThrough' in data) ||
+                (data.announcementsThrough is timestamp && data.announcementsThrough <= request.time)) &&
+              (!('personalThrough' in data) ||
+                (data.personalThrough is timestamp && data.personalThrough <= request.time));
+        }
+        allow read: if signedIn() && request.auth.uid == userId;
+        allow create, update: if signedIn() && request.auth.uid == userId && validReadState();
+        allow delete: if false;
+      }
 
       match /notifications/{notificationId} {
         allow read: if signedIn() && request.auth.uid == userId;

@@ -5,12 +5,11 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../data/sample_salons.dart';
 import '../models/hair_service.dart';
+import '../models/booking_history_layout.dart';
 import '../services/booking_service.dart';
 import '../services/scheduling_service.dart';
 import '../services/hair_service_catalog.dart';
 import '../services/vnpay_payment_service.dart';
-
-enum _BookingSection { registered, completed }
 
 class BookingHistoryScreen extends StatefulWidget {
   const BookingHistoryScreen({super.key});
@@ -28,27 +27,17 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
 
   final Set<String> _startingPaymentIds = <String>{};
   final Set<String> _editingBookingIds = <String>{};
+  final BookingService _bookingService = BookingService();
   final Set<String> _cancellingBookingIds = <String>{};
-  _BookingSection _selectedSection = _BookingSection.registered;
+  BookingHistorySection _selectedSection = BookingHistorySection.waiting;
   String? _selectedSalonId;
 
   String _effectiveStatus(Map<String, dynamic> data) {
-    final status = data['status']?.toString() ?? 'pending';
-    final payment = data['payment'];
-    final isPaid = payment is Map && payment['status'] == 'paid';
-    final isPayLater = payment is Map && payment['choice'] == 'pay_later';
-    return status == 'pending' && (isPaid || isPayLater) ? 'confirmed' : status;
+    return BookingHistoryLayout.status(data);
   }
 
   bool _belongsToSelectedSection(String status) {
-    return switch (_selectedSection) {
-      _BookingSection.registered =>
-        status == 'pending' ||
-            status == 'confirmed' ||
-            status == 'in_service' ||
-            status == 'cancelled',
-      _BookingSection.completed => status == 'completed',
-    };
+    return BookingHistoryLayout.belongs({'status': status}, _selectedSection);
   }
 
   String _formatPrice(int price) => '${price ~/ 1000}.000đ';
@@ -252,12 +241,13 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
         .where((service) => service.id.isNotEmpty)
         .toList();
     final selectedIds = currentServices.map((service) => service.id).toSet();
+    final catalog = HairServiceCatalog().watchActive();
 
     return showDialog<List<HairService>>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) => StreamBuilder<List<HairService>>(
-          stream: HairServiceCatalog().watchActive(),
+          stream: catalog,
           builder: (context, snapshot) {
             final services = <HairService>[...?snapshot.data];
             for (final current in currentServices) {
@@ -289,9 +279,15 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
               content: SizedBox(
                 width: 520,
                 height: 480,
-                child:
-                    snapshot.connectionState == ConnectionState.waiting &&
-                        services.isEmpty
+                child: snapshot.hasError
+                    ? const Center(
+                        child: Text(
+                          'Không tải được danh sách dịch vụ. Vui lòng mở lại và thử lại.',
+                          style: TextStyle(color: _muted),
+                        ),
+                      )
+                    : snapshot.connectionState == ConnectionState.waiting &&
+                          services.isEmpty
                     ? const Center(
                         child: CircularProgressIndicator(color: _gold),
                       )
@@ -349,7 +345,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                                 ),
                                 const Spacer(),
                                 Text(
-                                  _formatPrice(totalPrice),
+                                  'Tạm tính ${_formatPrice(totalPrice)}',
                                   style: const TextStyle(
                                     color: _gold,
                                     fontSize: 18,
@@ -368,7 +364,11 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                   child: const Text('Đóng'),
                 ),
                 FilledButton.icon(
-                  onPressed: selected.isEmpty
+                  onPressed:
+                      !snapshot.hasData ||
+                          snapshot.hasError ||
+                          selected.isEmpty ||
+                          selected.length > 10
                       ? null
                       : () => Navigator.of(dialogContext).pop(selected),
                   icon: const Icon(Icons.save_outlined),
@@ -390,14 +390,21 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     required String bookingId,
     required Map<String, dynamic> booking,
   }) async {
-    final selectedServices = await _showServiceEditor(booking);
-    if (selectedServices == null || !mounted) return;
+    if (_editingBookingIds.contains(bookingId) ||
+        !BookingHistoryLayout.canEditServices(booking, DateTime.now())) {
+      return;
+    }
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
-
     setState(() => _editingBookingIds.add(bookingId));
     try {
-      await BookingService().updateBookingServices(
+      final selectedServices = await _showServiceEditor(booking);
+      if (selectedServices == null ||
+          !mounted ||
+          FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        return;
+      }
+      await _bookingService.updateBookingServices(
         bookingId: bookingId,
         userId: user.uid,
         selectedServices: selectedServices,
@@ -407,6 +414,19 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
         const SnackBar(
           content: Text('Đã cập nhật dịch vụ và tổng tiền.'),
           backgroundColor: Colors.green,
+        ),
+      );
+    } on SchedulingRejectedException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message), backgroundColor: Colors.orange),
+      );
+    } on SchedulingTimeoutException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(error.toString()),
+          backgroundColor: Colors.orange,
         ),
       );
     } on BookingConflictException catch (error) {
@@ -756,7 +776,6 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     return _pageShell(
       child: Column(
         children: [
-          _sectionSelector(),
           Expanded(
             child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
               stream: bookingStream,
@@ -780,6 +799,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                     ];
                 final selectedSalonId =
                     _selectedSalonId ?? _defaultSalonId(allBookings);
+                final viewNow = DateTime.now();
                 final bookings =
                     allBookings.where((booking) {
                       final data = booking.data();
@@ -787,12 +807,29 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                       return data['salonId'] == selectedSalonId &&
                           _belongsToSelectedSection(status);
                     }).toList()..sort((first, second) {
-                      final timeComparison = _bookingCreatedAt(
-                        second,
-                      ).compareTo(_bookingCreatedAt(first));
+                      final timeComparison = BookingHistoryLayout.compare(
+                        first.data(),
+                        second.data(),
+                      );
                       if (timeComparison != 0) return timeComparison;
                       return second.id.compareTo(first.id);
                     });
+
+                final registrationDays = bookings
+                    .map(
+                      (booking) => BookingHistoryLayout.registrationDayKey(
+                        booking.data(),
+                      ),
+                    )
+                    .toList();
+                final bookingsPerDay = <String?, int>{};
+                for (final day in registrationDays) {
+                  bookingsPerDay.update(
+                    day,
+                    (currentCount) => currentCount + 1,
+                    ifAbsent: () => 1,
+                  );
+                }
 
                 final selectedSalon = sampleSalons.firstWhere(
                   (salon) => salon.id == selectedSalonId,
@@ -800,6 +837,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
 
                 return Column(
                   children: [
+                    _sectionSelector(allBookings, selectedSalonId),
                     _branchSelector(allBookings, selectedSalonId),
                     Expanded(
                       child: bookings.isEmpty
@@ -807,10 +845,14 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                               icon: Icons.event_note_rounded,
                               title: 'Chưa có lịch tại chi nhánh này',
                               message: switch (_selectedSection) {
-                                _BookingSection.registered =>
-                                  'Chưa có lịch đã đăng ký tại '
+                                BookingHistorySection.waiting =>
+                                  'Chưa có lịch chờ phục vụ tại '
                                       '${selectedSalon.name}.',
-                                _BookingSection.completed =>
+                                BookingHistorySection.inService =>
+                                  'Chưa có lịch đang phục vụ tại ${selectedSalon.name}.',
+                                BookingHistorySection.cancelled =>
+                                  'Chưa có lịch đã hủy tại ${selectedSalon.name}.',
+                                BookingHistorySection.completed =>
                                   'Chưa có lịch hoàn thành tại '
                                       '${selectedSalon.name}.',
                               },
@@ -831,10 +873,26 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                                       const SizedBox(height: 16),
                                   itemBuilder: (context, index) {
                                     final booking = bookings[index];
-                                    return _buildBookingCard(
-                                      context: context,
-                                      bookingId: booking.id,
-                                      data: booking.data(),
+                                    final day = registrationDays[index];
+                                    final showHeading =
+                                        index == 0 ||
+                                        day != registrationDays[index - 1];
+                                    return Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        if (showHeading)
+                                          _dateHeading(
+                                            day,
+                                            bookingsPerDay[day]!,
+                                            viewNow,
+                                          ),
+                                        _buildBookingCard(
+                                          context: context,
+                                          bookingId: booking.id,
+                                          data: booking.data(),
+                                        ),
+                                      ],
                                     );
                                   },
                                 );
@@ -925,10 +983,71 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     );
   }
 
-  Widget _sectionSelector() {
-    const items = <(_BookingSection, IconData, String)>[
-      (_BookingSection.registered, Icons.edit_calendar_rounded, 'Đã đăng ký'),
-      (_BookingSection.completed, Icons.task_alt_rounded, 'Đã hoàn thành'),
+  Widget _dateHeading(String? day, int count, DateTime now) {
+    final today = BookingHistoryLayout.vietnamTime(
+      now,
+    ).toIso8601String().substring(0, 10);
+    final overdue =
+        _selectedSection == BookingHistorySection.waiting &&
+        day != null &&
+        day.compareTo(today) < 0;
+    return Padding(
+      padding: const EdgeInsets.only(top: 10, bottom: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.calendar_today_outlined, color: _gold, size: 18),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  day == null
+                      ? BookingHistoryLayout.dayLabel(day, now)
+                      : 'Ngày đặt · ${BookingHistoryLayout.dayLabel(day, now)}',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 17,
+                  ),
+                ),
+              ),
+              Text('$count lịch', style: const TextStyle(color: _muted)),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            overdue
+                ? 'Đã qua ngày hẹn · Chưa cập nhật hoàn thành hoặc hủy'
+                : 'Giờ Việt Nam',
+            style: TextStyle(color: overdue ? _gold : _muted, fontSize: 12),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionSelector(
+    List<QueryDocumentSnapshot<Map<String, dynamic>>> bookings,
+    String salonId,
+  ) {
+    const items = <(BookingHistorySection, IconData, String)>[
+      (
+        BookingHistorySection.waiting,
+        Icons.event_available_rounded,
+        'Chờ phục vụ',
+      ),
+      (
+        BookingHistorySection.inService,
+        Icons.content_cut_rounded,
+        'Đang phục vụ',
+      ),
+      (
+        BookingHistorySection.completed,
+        Icons.task_alt_rounded,
+        'Đã hoàn thành',
+      ),
+      (BookingHistorySection.cancelled, Icons.event_busy_rounded, 'Đã hủy'),
     ];
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
@@ -942,7 +1061,9 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
               selected: selected,
               onSelected: (_) => setState(() => _selectedSection = item.$1),
               avatar: Icon(item.$2, size: 19, color: selected ? _ink : _muted),
-              label: Text(item.$3),
+              label: Text(
+                '${item.$3} (${bookings.where((b) => b.data()['salonId'] == salonId && BookingHistoryLayout.belongs(b.data(), item.$1)).length})',
+              ),
               labelStyle: TextStyle(
                 color: selected ? _ink : Colors.white,
                 fontWeight: FontWeight.w800,
@@ -1108,7 +1229,9 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     final int totalDuration =
         (data['totalDurationMinutes'] as num?)?.toInt() ?? 0;
     final Timestamp? appointmentTimestamp = data['appointmentAt'] as Timestamp?;
-    final DateTime? appointmentDate = appointmentTimestamp?.toDate();
+    final DateTime? appointmentDate = appointmentTimestamp == null
+        ? null
+        : BookingHistoryLayout.vietnamTime(appointmentTimestamp.toDate());
     final List<dynamic> services =
         data['services'] as List<dynamic>? ?? <dynamic>[];
     final List<String> serviceNames = services
@@ -1126,13 +1249,10 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     final String status = _effectiveStatus(data);
     final bool isStartingPayment = _startingPaymentIds.contains(bookingId);
     final bool isEditingServices = _editingBookingIds.contains(bookingId);
-    final bool hasVouchers =
-        (data['voucherIds'] as List<dynamic>? ?? const []).isNotEmpty;
-    final bool canEditServices =
-        !isPaid &&
-        paymentStatus == 'unpaid' &&
-        !hasVouchers &&
-        (status == 'pending' || status == 'confirmed');
+    final bool canEditServices = BookingHistoryLayout.canEditServices(
+      data,
+      DateTime.now(),
+    );
     final Color statusColor = _getStatusColor(status);
 
     return Container(
@@ -1286,7 +1406,10 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                       width: double.infinity,
                       height: 48,
                       child: OutlinedButton.icon(
-                        onPressed: isEditingServices
+                        onPressed:
+                            isEditingServices ||
+                                isStartingPayment ||
+                                _cancellingBookingIds.contains(bookingId)
                             ? null
                             : () => _editBookingServices(
                                 bookingId: bookingId,
@@ -1315,15 +1438,6 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                           ),
                         ),
                       ),
-                    ),
-                  ] else if (!isPaid &&
-                      hasVouchers &&
-                      (status == 'pending' || status == 'confirmed')) ...[
-                    const SizedBox(height: 10),
-                    const Text(
-                      'Lịch đang dùng voucher nên không thể đổi dịch vụ. '
-                      'Bạn có thể hủy và đặt lại lịch.',
-                      style: TextStyle(color: _muted, fontSize: 12.5),
                     ),
                   ],
                   if (status == 'completed')
