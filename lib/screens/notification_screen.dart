@@ -4,9 +4,67 @@ import 'package:flutter/material.dart';
 
 import '../models/loyalty_settings.dart';
 import '../models/voucher.dart';
+import '../services/inbox_read_service.dart';
 
-class NotificationScreen extends StatelessWidget {
+class NotificationScreen extends StatefulWidget {
   const NotificationScreen({super.key});
+  @override
+  State<NotificationScreen> createState() => _NotificationScreenState();
+}
+
+class _NotificationScreenState extends State<NotificationScreen>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  late final TabController _tabs;
+  String? _acknowledged;
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _tabs = TabController(length: 2, vsync: this)..addListener(_tabChanged);
+  }
+
+  void _tabChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _tabs.removeListener(_tabChanged);
+    _tabs.dispose();
+    super.dispose();
+  }
+
+  void _markVisible(String uid, Timestamp? announcements, Timestamp? personal) {
+    final signature = '$uid/$announcements/$personal';
+    if (_acknowledged == signature ||
+        (announcements == null && personal == null)) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted ||
+          _tabs.index != 0 ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          _acknowledged == signature) {
+        return;
+      }
+      _acknowledged = signature;
+      try {
+        await InboxReadService(uid).markNotificationsRead(
+          announcements: announcements,
+          personal: personal,
+        );
+      } catch (_) {
+        if (_acknowledged == signature) _acknowledged = null;
+      }
+    });
+  }
 
   static const _ink = Color(0xFF08111E);
   static const _surface = Color(0xF2121B28);
@@ -46,10 +104,7 @@ class NotificationScreen extends StatelessWidget {
       const Color(0xFF59D38C),
     ),
     'booking_completed' => (Icons.task_alt_rounded, const Color(0xFF63B3FF)),
-    'booking_cancelled' => (
-      Icons.event_busy_rounded,
-      const Color(0xFFFF6B6B),
-    ),
+    'booking_cancelled' => (Icons.event_busy_rounded, const Color(0xFFFF6B6B)),
     'payment_confirmed' => (Icons.verified_rounded, const Color(0xFF59D38C)),
     _ => (Icons.notifications_active_rounded, _gold),
   };
@@ -80,7 +135,8 @@ class NotificationScreen extends StatelessWidget {
             'Thông báo & ưu đãi',
             style: TextStyle(fontWeight: FontWeight.w800),
           ),
-          bottom: const TabBar(
+          bottom: TabBar(
+            controller: _tabs,
             indicatorColor: _gold,
             labelColor: _gold,
             unselectedLabelColor: _muted,
@@ -102,6 +158,7 @@ class NotificationScreen extends StatelessWidget {
             ),
             const ColoredBox(color: Color(0xED08111E)),
             TabBarView(
+              controller: _tabs,
               children: [_buildNotices(user.uid), _buildVouchers(user.uid)],
             ),
           ],
@@ -112,7 +169,9 @@ class NotificationScreen extends StatelessWidget {
 
   Widget _buildNotices(String userId) {
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance.collection('announcements').snapshots(),
+      stream: FirebaseFirestore.instance
+          .collection('announcements')
+          .snapshots(),
       builder: (context, announcementSnapshot) {
         return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
           stream: FirebaseFirestore.instance
@@ -121,7 +180,8 @@ class NotificationScreen extends StatelessWidget {
               .collection('notifications')
               .snapshots(),
           builder: (context, personalSnapshot) {
-            if (announcementSnapshot.connectionState == ConnectionState.waiting ||
+            if (announcementSnapshot.connectionState ==
+                    ConnectionState.waiting ||
                 personalSnapshot.connectionState == ConnectionState.waiting) {
               return const Center(
                 child: CircularProgressIndicator(color: _gold),
@@ -131,6 +191,17 @@ class NotificationScreen extends StatelessWidget {
               ...?announcementSnapshot.data?.docs.map((doc) => doc.data()),
               ...?personalSnapshot.data?.docs.map((doc) => doc.data()),
             ]..sort((a, b) => _dateOf(b).compareTo(_dateOf(a)));
+            if (!announcementSnapshot.hasError && !personalSnapshot.hasError) {
+              _markVisible(
+                userId,
+                InboxReadService.latest(
+                  announcementSnapshot.data?.docs.map((d) => d.data()) ?? [],
+                ),
+                InboxReadService.latest(
+                  personalSnapshot.data?.docs.map((d) => d.data()) ?? [],
+                ),
+              );
+            }
             if (notices.isEmpty) {
               return _empty(
                 Icons.notifications_none_rounded,
@@ -138,57 +209,54 @@ class NotificationScreen extends StatelessWidget {
                 'Ưu đãi và cập nhật lịch hẹn sẽ xuất hiện tại đây.',
               );
             }
-            return _centeredList(
-              notices.length,
-              (context, index) {
-                final data = notices[index];
-                final appearance = _appearance(
-                  data['type']?.toString() ?? 'general',
-                );
-                final salonName = data['salonName']?.toString() ?? '';
-                return _card(
-                  borderColor: appearance.$2,
-                  icon: appearance.$1,
-                  iconColor: appearance.$2,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        data['title']?.toString() ?? 'Thông báo mới',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                        ),
+            return _centeredList(notices.length, (context, index) {
+              final data = notices[index];
+              final appearance = _appearance(
+                data['type']?.toString() ?? 'general',
+              );
+              final salonName = data['salonName']?.toString() ?? '';
+              return _card(
+                borderColor: appearance.$2,
+                icon: appearance.$1,
+                iconColor: appearance.$2,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      data['title']?.toString() ?? 'Thông báo mới',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
                       ),
-                      if (salonName.isNotEmpty) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          salonName,
-                          style: TextStyle(
-                            color: appearance.$2,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 7),
+                    ),
+                    if (salonName.isNotEmpty) ...[
+                      const SizedBox(height: 4),
                       Text(
-                        data['message']?.toString() ?? '',
-                        style: const TextStyle(color: _muted, height: 1.45),
-                      ),
-                      const SizedBox(height: 9),
-                      Text(
-                        _relativeTime(_dateOf(data)),
-                        style: const TextStyle(
-                          color: Color(0xFF8792A2),
-                          fontSize: 12,
+                        salonName,
+                        style: TextStyle(
+                          color: appearance.$2,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                     ],
-                  ),
-                );
-              },
-            );
+                    const SizedBox(height: 7),
+                    Text(
+                      data['message']?.toString() ?? '',
+                      style: const TextStyle(color: _muted, height: 1.45),
+                    ),
+                    const SizedBox(height: 9),
+                    Text(
+                      _relativeTime(_dateOf(data)),
+                      style: const TextStyle(
+                        color: Color(0xFF8792A2),
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            });
           },
         );
       },
@@ -235,7 +303,8 @@ class NotificationScreen extends StatelessWidget {
   }
 
   Widget _voucherCard(Voucher voucher) {
-    final expired = voucher.expiresAt != null &&
+    final expired =
+        voucher.expiresAt != null &&
         !voucher.expiresAt!.isAfter(DateTime.now());
     final alreadyUsed = voucher.isUsed;
     final unavailable = alreadyUsed || !voucher.isActive || expired;
@@ -273,10 +342,7 @@ class NotificationScreen extends StatelessWidget {
             const SizedBox(height: 5),
             Text(
               'Mã ${voucher.code} · Giảm ${voucher.discountPercent}%',
-              style: const TextStyle(
-                color: _gold,
-                fontWeight: FontWeight.w800,
-              ),
+              style: const TextStyle(color: _gold, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 6),
             Text(
@@ -319,9 +385,7 @@ class NotificationScreen extends StatelessWidget {
           .doc('loyalty')
           .snapshots(),
       builder: (context, settingsSnapshot) {
-        final settings = LoyaltySettings.fromMap(
-          settingsSnapshot.data?.data(),
-        );
+        final settings = LoyaltySettings.fromMap(settingsSnapshot.data?.data());
         if (!settings.visitRewardEnabled && !settings.orderRewardEnabled) {
           return _loyaltyCard(
             title: 'Chương trình tích lũy',
@@ -342,7 +406,8 @@ class NotificationScreen extends StatelessWidget {
               .where('userId', isEqualTo: userId)
               .snapshots(),
           builder: (context, bookingSnapshot) {
-            final completed = bookingSnapshot.data?.docs.where((document) {
+            final completed =
+                bookingSnapshot.data?.docs.where((document) {
                   return document.data()['status'] == 'completed';
                 }).length ??
                 0;

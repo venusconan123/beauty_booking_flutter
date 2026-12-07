@@ -30,6 +30,7 @@ import 'profile_screen.dart';
 import 'support_chat_screen.dart';
 import 'salon_assistant_screen.dart';
 import '../services/hair_service_catalog.dart';
+import '../widgets/inbox_badge.dart';
 
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
@@ -463,10 +464,14 @@ class HomeScreen extends StatelessWidget {
               onPressed: () => isAdmin
                   ? _openAdminChatScreen(context)
                   : _openSupportChat(context),
-              icon: Icon(
-                isAdmin
-                    ? Icons.support_agent_rounded
-                    : Icons.chat_bubble_rounded,
+              icon: InboxBadge(
+                userId: user.uid,
+                kind: isAdmin ? InboxKind.adminChat : InboxKind.customerChat,
+                child: Icon(
+                  isAdmin
+                      ? Icons.support_agent_rounded
+                      : Icons.chat_bubble_rounded,
+                ),
               ),
               label: Text(
                 isAdmin ? 'Tin nhắn khách hàng' : 'Chat với admin',
@@ -525,7 +530,9 @@ class HomeScreen extends StatelessWidget {
                 PopupMenuButton<String>(
                   tooltip: 'Menu tài khoản',
                   color: _panel,
-                  icon: const Icon(Icons.menu_rounded, color: _gold),
+                  icon: _notificationBadge(
+                    const Icon(Icons.menu_rounded, color: _gold),
+                  ),
                   onSelected: (value) {
                     switch (value) {
                       case 'map':
@@ -564,7 +571,12 @@ class HomeScreen extends StatelessWidget {
                         value: item.$1,
                         child: Row(
                           children: [
-                            Icon(item.$3, color: _gold, size: 20),
+                            if (item.$1 == 'notifications')
+                              _notificationBadge(
+                                Icon(item.$3, color: _gold, size: 20),
+                              )
+                            else
+                              Icon(item.$3, color: _gold, size: 20),
                             const SizedBox(width: 12),
                             Text(
                               item.$2,
@@ -586,10 +598,12 @@ class HomeScreen extends StatelessWidget {
                   icon: Icons.calendar_month_outlined,
                   onPressed: () => _openBookingHistory(context),
                 ),
-                _headerIcon(
-                  tooltip: 'Thông báo',
-                  icon: Icons.notifications_none_rounded,
-                  onPressed: () => _openNotifications(context),
+                _notificationBadge(
+                  _headerIcon(
+                    tooltip: 'Thông báo',
+                    icon: Icons.notifications_none_rounded,
+                    onPressed: () => _openNotifications(context),
+                  ),
                 ),
                 _headerIcon(
                   tooltip: 'Hồ sơ cá nhân',
@@ -607,6 +621,13 @@ class HomeScreen extends StatelessWidget {
         );
       },
     );
+  }
+
+  Widget _notificationBadge(Widget child) {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    return uid == null
+        ? child
+        : InboxBadge(userId: uid, kind: InboxKind.notifications, child: child);
   }
 
   Widget _navText(String label, {bool selected = false}) {
