@@ -11,17 +11,18 @@ class BarberSelectionScreen extends StatefulWidget {
   final Salon salon;
   final List<HairService> selectedServices;
   final Hairstyle? selectedHairstyle;
+  final Stream<List<Barber>> Function(String)? loadBarbers;
 
   const BarberSelectionScreen({
     super.key,
     required this.salon,
     required this.selectedServices,
     this.selectedHairstyle,
+    this.loadBarbers,
   });
 
   @override
-  State<BarberSelectionScreen> createState() =>
-      _BarberSelectionScreenState();
+  State<BarberSelectionScreen> createState() => _BarberSelectionScreenState();
 }
 
 class _BarberSelectionScreenState extends State<BarberSelectionScreen> {
@@ -33,26 +34,54 @@ class _BarberSelectionScreenState extends State<BarberSelectionScreen> {
 
   String? _selectedBarberId;
   List<Barber> _barbers = const [];
+  late Stream<List<Barber>> _barbersStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _barbersStream = _load();
+  }
+
+  Stream<List<Barber>> _load() =>
+      (widget.loadBarbers ?? BarberService().watchBySalon)(widget.salon.id);
+
+  void _refresh() => setState(() {
+    _selectedBarberId = null;
+    _barbers = const [];
+    _barbersStream = _load();
+  });
 
   void _continue() {
     if (_selectedBarberId == null) return;
     final useAnyBarber = _selectedBarberId == 'any_barber';
+    if (!useAnyBarber &&
+        !_barbers.any((barber) => barber.id == _selectedBarberId)) {
+      setState(() => _selectedBarberId = null);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Lịch làm đã thay đổi. Vui lòng chọn lại nhân viên.'),
+        ),
+      );
+      return;
+    }
     final selectedBarber = useAnyBarber
         ? null
-        : _barbers.firstWhere(
-            (barber) => barber.id == _selectedBarberId,
-          );
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => DateTimeSelectionScreen(
-          salon: widget.salon,
-          selectedServices: widget.selectedServices,
-          selectedHairstyle: widget.selectedHairstyle,
-          selectedBarber: selectedBarber,
-          useAnyBarber: useAnyBarber,
-        ),
-      ),
-    );
+        : _barbers.firstWhere((barber) => barber.id == _selectedBarberId);
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (_) => DateTimeSelectionScreen(
+              salon: widget.salon,
+              selectedServices: widget.selectedServices,
+              selectedHairstyle: widget.selectedHairstyle,
+              selectedBarber: selectedBarber,
+              useAnyBarber: useAnyBarber,
+            ),
+          ),
+        )
+        .then((_) {
+          if (mounted) _refresh();
+        });
   }
 
   @override
@@ -66,20 +95,34 @@ class _BarberSelectionScreenState extends State<BarberSelectionScreen> {
           'Chọn nhân viên',
           style: TextStyle(fontWeight: FontWeight.w800),
         ),
+        actions: [
+          IconButton(
+            tooltip: 'Làm mới danh sách thợ',
+            onPressed: _refresh,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
       ),
       body: StreamBuilder<List<Barber>>(
-        stream: BarberService().watchBySalon(widget.salon.id),
+        stream: _barbersStream,
         builder: (context, snapshot) {
-          if (!snapshot.hasData) {
+          if (snapshot.hasError) {
             return const Center(
-              child: CircularProgressIndicator(color: _gold),
+              child: Text(
+                'Không thể kiểm tra lịch làm. Vui lòng thử lại.',
+                style: TextStyle(color: _muted),
+              ),
             );
+          }
+          if (!snapshot.hasData ||
+              snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator(color: _gold));
           }
           _barbers = snapshot.data!;
           if (_barbers.isEmpty) {
             return const Center(
               child: Text(
-                'Chi nhánh hiện chưa có nhân viên.',
+                'Chi nhánh chưa có nhân viên được xếp ca trong 7 ngày tới.',
                 style: TextStyle(color: _muted),
               ),
             );
@@ -117,10 +160,10 @@ class _BarberSelectionScreenState extends State<BarberSelectionScreen> {
                   final columns = constraints.maxWidth >= 1000
                       ? 4
                       : constraints.maxWidth >= 680
-                          ? 3
-                          : constraints.maxWidth >= 460
-                              ? 2
-                              : 1;
+                      ? 3
+                      : constraints.maxWidth >= 460
+                      ? 2
+                      : 1;
                   return GridView.builder(
                     shrinkWrap: true,
                     physics: const NeverScrollableScrollPhysics(),
@@ -151,8 +194,7 @@ class _BarberSelectionScreenState extends State<BarberSelectionScreen> {
           child: SizedBox(
             height: 51,
             child: FilledButton.icon(
-              onPressed:
-                  _selectedBarberId == null ? null : _continue,
+              onPressed: _selectedBarberId == null ? null : _continue,
               style: FilledButton.styleFrom(
                 backgroundColor: _gold,
                 foregroundColor: _ink,
@@ -236,11 +278,7 @@ class _BarberSelectionScreenState extends State<BarberSelectionScreen> {
                   : null,
               child: barber.imageUrl?.isNotEmpty == true
                   ? null
-                  : const Icon(
-                      Icons.person_rounded,
-                      size: 48,
-                      color: _gold,
-                    ),
+                  : const Icon(Icons.person_rounded, size: 48, color: _gold),
             ),
             const SizedBox(height: 11),
             Text(
@@ -259,12 +297,14 @@ class _BarberSelectionScreenState extends State<BarberSelectionScreen> {
               style: const TextStyle(color: _muted, fontSize: 12),
             ),
             const SizedBox(height: 7),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 const Icon(Icons.star_rounded, color: _gold, size: 18),
                 Text(
-                  ' ${barber.rating} (${barber.reviewCount})',
+                  ' ${barber.reviewSummary}',
+                  textAlign: TextAlign.center,
                   style: const TextStyle(color: Colors.white),
                 ),
               ],
@@ -290,4 +330,3 @@ class _BarberSelectionScreenState extends State<BarberSelectionScreen> {
     );
   }
 }
-

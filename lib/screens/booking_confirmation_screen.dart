@@ -9,6 +9,7 @@ import '../models/hairstyle.dart';
 import '../models/salon.dart';
 import '../models/voucher.dart';
 import '../services/booking_service.dart';
+import '../services/scheduling_service.dart';
 import '../services/vnpay_payment_service.dart';
 import '../services/voucher_service.dart';
 
@@ -427,12 +428,9 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
     });
 
     try {
-      await FirebaseFirestore.instance.collection('users').doc(user.uid).set({
-        'name': user.displayName ?? '',
-        'email': user.email ?? '',
-        'phone': phone,
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+      await FirebaseFirestore.instance.collection('users').doc(user.uid).update(
+        {'phone': phone, 'updatedAt': FieldValue.serverTimestamp()},
+      );
 
       final DateTime appointmentDateTime = _createAppointmentDateTime();
 
@@ -494,6 +492,22 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
       }
 
       Navigator.of(context).popUntil((route) => route.isFirst);
+    } on SchedulingRejectedException catch (error) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Không thể lưu lịch hẹn'),
+          content: Text(error.message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Đóng'),
+            ),
+          ],
+        ),
+      );
     } on BookingConflictException catch (error) {
       if (!mounted) {
         return;
@@ -505,10 +519,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
     } on StateError catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(error.message),
-          backgroundColor: Colors.orange,
-        ),
+        SnackBar(content: Text(error.message), backgroundColor: Colors.orange),
       );
     } on FirebaseException catch (error) {
       if (!mounted) {
@@ -730,10 +741,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
                   const SizedBox(height: 8),
                   Text(
                     'Chi nhánh chỉ sử dụng số này để liên hệ với bạn khi cần.',
-                    style: TextStyle(
-                      color: Colors.grey.shade700,
-                      fontSize: 13,
-                    ),
+                    style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
                   ),
                 ],
               ),

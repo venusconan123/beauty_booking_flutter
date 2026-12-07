@@ -19,6 +19,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
   static const _muted = Color(0xFFABB8C9);
 
   final BarberService _service = BarberService();
+  late Stream<List<Barber>> _employeesStream;
   String _selectedSalonId = sampleSalons.first.id;
   bool _initializing = true;
   String? _initializationError;
@@ -26,12 +27,13 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
   @override
   void initState() {
     super.initState();
+    _employeesStream = _service.watchAll();
     _initialize();
   }
 
   Future<void> _initialize() async {
     try {
-      await _service.ensureDefaults();
+      // Demo fixtures are seeded explicitly; opening a screen never overwrites employees.
     } catch (error) {
       _initializationError = '$error';
     } finally {
@@ -42,11 +44,9 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
   Future<void> _openForm([Barber? barber]) async {
     final name = TextEditingController(text: barber?.name ?? '');
     final age = TextEditingController(text: '${barber?.age ?? 25}');
-    final experience =
-        TextEditingController(text: '${barber?.experienceYears ?? 1}');
-    final rating = TextEditingController(text: '${barber?.rating ?? 5}');
-    final reviewCount =
-        TextEditingController(text: '${barber?.reviewCount ?? 0}');
+    final experience = TextEditingController(
+      text: '${barber?.experienceYears ?? 1}',
+    );
     final imageUrl = TextEditingController(text: barber?.imageUrl ?? '');
     final skills = TextEditingController(
       text: barber?.skills.join(', ') ?? 'Cắt tóc, Tạo kiểu',
@@ -95,9 +95,8 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                         .toList(),
                     onChanged: saving
                         ? null
-                        : (value) => setDialogState(
-                            () => salonId = value ?? salonId,
-                          ),
+                        : (value) =>
+                              setDialogState(() => salonId = value ?? salonId),
                   ),
                   const SizedBox(height: 12),
                   Row(
@@ -123,7 +122,10 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                           items: const [
                             DropdownMenuItem(value: 'Nam', child: Text('Nam')),
                             DropdownMenuItem(value: 'Nữ', child: Text('Nữ')),
-                            DropdownMenuItem(value: 'Khác', child: Text('Khác')),
+                            DropdownMenuItem(
+                              value: 'Khác',
+                              child: Text('Khác'),
+                            ),
                           ],
                           onChanged: saving
                               ? null
@@ -135,35 +137,16 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _input(
-                          experience,
-                          'Năm kinh nghiệm',
-                          Icons.workspace_premium_outlined,
-                          keyboardType: TextInputType.number,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _input(
-                          rating,
-                          'Điểm đánh giá',
-                          Icons.star_outline_rounded,
-                          keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true,
-                          ),
-                        ),
-                      ),
-                    ],
+                  _input(
+                    experience,
+                    'Năm kinh nghiệm',
+                    Icons.workspace_premium_outlined,
+                    keyboardType: TextInputType.number,
                   ),
                   const SizedBox(height: 12),
-                  _input(
-                    reviewCount,
-                    'Số lượt đánh giá',
-                    Icons.reviews_outlined,
-                    keyboardType: TextInputType.number,
+                  const Text(
+                    'Điểm và số lượt đánh giá được tính tự động từ đánh giá của khách có lịch đã hoàn thành.',
+                    style: TextStyle(color: _muted, fontSize: 12),
                   ),
                   const SizedBox(height: 12),
                   _input(
@@ -178,12 +161,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                     Icons.image_outlined,
                   ),
                   const SizedBox(height: 12),
-                  _input(
-                    bio,
-                    'Giới thiệu',
-                    Icons.notes_rounded,
-                    maxLines: 4,
-                  ),
+                  _input(bio, 'Giới thiệu', Icons.notes_rounded, maxLines: 4),
                   SwitchListTile.adaptive(
                     value: isActive,
                     activeTrackColor: _gold,
@@ -197,9 +175,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                     ),
                     onChanged: saving
                         ? null
-                        : (value) => setDialogState(
-                            () => isActive = value,
-                          ),
+                        : (value) => setDialogState(() => isActive = value),
                   ),
                 ],
               ),
@@ -236,8 +212,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                         age: int.tryParse(age.text) ?? 25,
                         gender: gender,
                         experienceYears: int.tryParse(experience.text) ?? 0,
-                        rating: double.tryParse(rating.text) ?? 5,
-                        reviewCount: int.tryParse(reviewCount.text) ?? 0,
+                        rating: 0,
                         imageUrl: imageUrl.text.trim().isEmpty
                             ? null
                             : imageUrl.text.trim(),
@@ -282,16 +257,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
       ),
     );
 
-    for (final controller in [
-      name,
-      age,
-      experience,
-      rating,
-      reviewCount,
-      imageUrl,
-      skills,
-      bio,
-    ]) {
+    for (final controller in [name, age, experience, imageUrl, skills, bio]) {
       controller.dispose();
     }
   }
@@ -333,11 +299,11 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
       builder: (context) => AlertDialog(
         backgroundColor: _panel,
         title: const Text(
-          'Xóa nhân viên',
+          'Ngừng hoạt động nhân viên',
           style: TextStyle(color: Colors.white),
         ),
         content: Text(
-          'Bạn có chắc muốn xóa ${barber.name} khỏi hệ thống?',
+          'Ngừng hoạt động ${barber.name}? Hồ sơ và lịch sử vẫn được giữ lại.',
           style: const TextStyle(color: _muted),
         ),
         actions: [
@@ -350,7 +316,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
               backgroundColor: const Color(0xFFD94B4B),
             ),
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Xóa'),
+            child: const Text('Ngừng hoạt động'),
           ),
         ],
       ),
@@ -385,10 +351,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
           SizedBox(
             height: 72,
             child: ListView.separated(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 16,
-                vertical: 12,
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               scrollDirection: Axis.horizontal,
               itemCount: sampleSalons.length,
               separatorBuilder: (_, _) => const SizedBox(width: 10),
@@ -412,9 +375,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
           ),
           if (_initializing)
             const Expanded(
-              child: Center(
-                child: CircularProgressIndicator(color: _gold),
-              ),
+              child: Center(child: CircularProgressIndicator(color: _gold)),
             )
           else if (_initializationError != null)
             Expanded(
@@ -432,12 +393,29 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
           else
             Expanded(
               child: StreamBuilder<List<Barber>>(
-                stream: _service.watchAll(),
+                stream: _employeesStream,
                 builder: (context, snapshot) {
+                  if (snapshot.hasError) {
+                    return Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            'Không thể tải nhân viên và đánh giá. Vui lòng thử lại.',
+                            style: TextStyle(color: _muted),
+                          ),
+                          TextButton(
+                            onPressed: () => setState(
+                              () => _employeesStream = _service.watchAll(),
+                            ),
+                            child: const Text('Thử lại'),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
                   final employees = (snapshot.data ?? const <Barber>[])
-                      .where(
-                        (barber) => barber.salonId == _selectedSalonId,
-                      )
+                      .where((barber) => barber.salonId == _selectedSalonId)
                       .toList();
                   if (!snapshot.hasData) {
                     return const Center(
@@ -457,13 +435,12 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                       final columns = constraints.maxWidth >= 1100
                           ? 3
                           : constraints.maxWidth >= 680
-                              ? 2
-                              : 1;
+                          ? 2
+                          : 1;
                       return GridView.builder(
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
                         itemCount: employees.length,
-                        gridDelegate:
-                            SliverGridDelegateWithFixedCrossAxisCount(
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                           crossAxisCount: columns,
                           crossAxisSpacing: 14,
                           mainAxisSpacing: 14,
@@ -501,11 +478,7 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                 : null,
             child: barber.imageUrl?.isNotEmpty == true
                 ? null
-                : const Icon(
-                    Icons.person_rounded,
-                    color: _gold,
-                    size: 42,
-                  ),
+                : const Icon(Icons.person_rounded, color: _gold, size: 42),
           ),
           const SizedBox(width: 13),
           Expanded(
@@ -532,14 +505,14 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
                 const SizedBox(height: 7),
                 Row(
                   children: [
-                    const Icon(
-                      Icons.star_rounded,
-                      color: _gold,
-                      size: 18,
-                    ),
-                    Text(
-                      ' ${barber.rating}',
-                      style: const TextStyle(color: Colors.white),
+                    const Icon(Icons.star_rounded, color: _gold, size: 18),
+                    Flexible(
+                      child: Text(
+                        ' ${barber.reviewSummary}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white),
+                      ),
                     ),
                     const Spacer(),
                     Icon(
@@ -567,15 +540,12 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
             itemBuilder: (_) => const [
               PopupMenuItem(
                 value: 'edit',
-                child: Text(
-                  'Chỉnh sửa',
-                  style: TextStyle(color: Colors.white),
-                ),
+                child: Text('Chỉnh sửa', style: TextStyle(color: Colors.white)),
               ),
               PopupMenuItem(
                 value: 'delete',
                 child: Text(
-                  'Xóa',
+                  'Ngừng hoạt động',
                   style: TextStyle(color: Colors.redAccent),
                 ),
               ),
@@ -586,4 +556,3 @@ class _AdminBarberScreenState extends State<AdminBarberScreen> {
     );
   }
 }
-

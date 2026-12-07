@@ -1,12 +1,10 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
-import '../data/sample_barbers.dart';
 import '../models/barber.dart';
 import '../models/hair_service.dart';
 import '../models/hairstyle.dart';
 import '../models/salon.dart';
-import '../services/barber_service.dart';
+import '../services/scheduling_service.dart';
 import 'booking_confirmation_screen.dart';
 
 class DateTimeSelectionScreen extends StatefulWidget {
@@ -15,6 +13,8 @@ class DateTimeSelectionScreen extends StatefulWidget {
   final Hairstyle? selectedHairstyle;
   final Barber? selectedBarber;
   final bool useAnyBarber;
+  final SchedulingService? schedulingService;
+  final DateTime? initialDate;
 
   const DateTimeSelectionScreen({
     super.key,
@@ -23,6 +23,8 @@ class DateTimeSelectionScreen extends StatefulWidget {
     this.selectedHairstyle,
     required this.selectedBarber,
     required this.useAnyBarber,
+    this.schedulingService,
+    this.initialDate,
   });
 
   @override
@@ -40,11 +42,14 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
 
   late final List<DateTime> _availableDates;
 
-  late final Stream<Map<String, List<DateTime>>> _bookedSlotsStream;
+  late Stream<Map<String, List<DateTime>>> _bookedSlotsStream;
 
   DateTime? _selectedDate;
   String? _selectedTime;
-  late List<Barber> _salonBarbers;
+  Set<String> _serverTimes = {};
+  String? _serverDate;
+  int _availabilityGeneration = 0;
+  late final SchedulingService _scheduling;
 
   int get _totalDuration {
     return widget.selectedServices.fold(0, (total, service) {
@@ -83,15 +88,14 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
   int _minutesFromClock(String value) {
     final parts = value.split(':');
     if (parts.length != 2) return 0;
-    return (int.tryParse(parts[0]) ?? 0) * 60 +
-        (int.tryParse(parts[1]) ?? 0);
+    return (int.tryParse(parts[0]) ?? 0) * 60 + (int.tryParse(parts[1]) ?? 0);
   }
 
   @override
   void initState() {
     super.initState();
 
-    final DateTime now = DateTime.now();
+    final DateTime now = DateTime.now().toUtc().add(const Duration(hours: 7));
 
     final DateTime today = DateTime(now.year, now.month, now.day);
 
@@ -100,54 +104,47 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
     });
 
     _selectedDate = _availableDates.first;
-    _salonBarbers = getBarbersBySalonId(widget.salon.id);
-    BarberService().getBySalon(widget.salon.id).then((barbers) {
-      if (!mounted) return;
-      setState(() => _salonBarbers = barbers);
-    });
+    final requested = widget.initialDate;
+    if (requested != null) {
+      final date = DateTime(requested.year, requested.month, requested.day);
+      if (!date.isBefore(today) &&
+          !date.isAfter(today.add(const Duration(days: 90)))) {
+        if (!_availableDates.any((day) => _isSameDate(day, date))) {
+          _availableDates.add(date);
+          _availableDates.sort();
+        }
+        _selectedDate = date;
+      }
+    }
+    _scheduling = widget.schedulingService ?? SchedulingService();
     _bookedSlotsStream = _createBookedSlotsStream();
   }
 
-  Stream<Map<String, List<DateTime>>> _createBookedSlotsStream() {
-    return FirebaseFirestore.instance
-        .collection('booking_slots')
-        .where('salonId', isEqualTo: widget.salon.id)
-        .snapshots()
-        .map((snapshot) {
-          final Map<String, List<DateTime>> slotsByBarber = {};
-
-          for (final document in snapshot.docs) {
-            final Map<String, dynamic> data = document.data();
-
-            final String? barberId = data['barberId'] as String?;
-
-            final Timestamp? slotTimestamp = data['slotAt'] as Timestamp?;
-
-            if (barberId == null || slotTimestamp == null) {
-              continue;
-            }
-
-            slotsByBarber.putIfAbsent(barberId, () => []);
-
-            slotsByBarber[barberId]!.add(slotTimestamp.toDate());
-          }
-
-          return slotsByBarber;
-        });
+  Stream<Map<String, List<DateTime>>> _createBookedSlotsStream() async* {
+    final date = SchedulingService.dateKey(_selectedDate!);
+    final generation = ++_availabilityGeneration;
+    final result = await _scheduling.call('getAvailability', {
+      'salonId': widget.salon.id,
+      'dateKey': date,
+      'serviceIds': widget.selectedServices.map((s) => s.id).toList(),
+      'barberId': widget.useAnyBarber ? null : widget.selectedBarber?.id,
+    });
+    if (!mounted ||
+        generation != _availabilityGeneration ||
+        date != SchedulingService.dateKey(_selectedDate!)) {
+      return;
+    }
+    _serverTimes = (result['slots'] as List)
+        .map((s) => (s as Map)['time'] as String)
+        .toSet();
+    _serverDate = date;
+    yield <String, List<DateTime>>{};
   }
 
   bool _isSameDate(DateTime first, DateTime second) {
     return first.year == second.year &&
         first.month == second.month &&
         first.day == second.day;
-  }
-
-  bool _isSameMinute(DateTime first, DateTime second) {
-    return first.year == second.year &&
-        first.month == second.month &&
-        first.day == second.day &&
-        first.hour == second.hour &&
-        first.minute == second.minute;
   }
 
   DateTime _createDateTimeFromTime(String time) {
@@ -172,71 +169,22 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
 
     final DateTime slotTime = _createDateTimeFromTime(time);
 
-    return slotTime.isBefore(DateTime.now());
-  }
-
-  bool _barberHasConflict({
-    required String barberId,
-    required DateTime appointmentStart,
-    required Map<String, List<DateTime>> bookedSlotsByBarber,
-  }) {
-    final List<DateTime> barberBookedSlots =
-        bookedSlotsByBarber[barberId] ?? const <DateTime>[];
-
-    final int numberOfSlots = (_totalDuration / 30).ceil();
-
-    for (int index = 0; index < numberOfSlots; index++) {
-      final DateTime requiredSlot = appointmentStart.add(
-        Duration(minutes: index * 30),
-      );
-
-      final bool slotAlreadyBooked = barberBookedSlots.any((bookedSlot) {
-        return _isSameMinute(bookedSlot, requiredSlot);
-      });
-
-      if (slotAlreadyBooked) {
-        return true;
-      }
-    }
-
-    return false;
+    final instant = DateTime.utc(
+      slotTime.year,
+      slotTime.month,
+      slotTime.day,
+      slotTime.hour,
+      slotTime.minute,
+    ).subtract(const Duration(hours: 7));
+    return instant.isBefore(DateTime.now().toUtc());
   }
 
   bool _isBookedTime(
     String time,
     Map<String, List<DateTime>> bookedSlotsByBarber,
   ) {
-    if (_selectedDate == null) {
-      return false;
-    }
-
-    final DateTime appointmentStart = _createDateTimeFromTime(time);
-
-    if (widget.useAnyBarber) {
-      if (_salonBarbers.isEmpty) {
-        return true;
-      }
-
-      return _salonBarbers.every((barber) {
-        return _barberHasConflict(
-          barberId: barber.id,
-          appointmentStart: appointmentStart,
-          bookedSlotsByBarber: bookedSlotsByBarber,
-        );
-      });
-    }
-
-    final Barber? selectedBarber = widget.selectedBarber;
-
-    if (selectedBarber == null) {
-      return true;
-    }
-
-    return _barberHasConflict(
-      barberId: selectedBarber.id,
-      appointmentStart: appointmentStart,
-      bookedSlotsByBarber: bookedSlotsByBarber,
-    );
+    return _serverDate != SchedulingService.dateKey(_selectedDate!) ||
+        !_serverTimes.contains(time);
   }
 
   bool _isUnavailableTime(
@@ -264,8 +212,13 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
     setState(() {
       _selectedDate = date;
       _selectedTime = null;
+      _serverDate = null;
+      _serverTimes = {};
+      _bookedSlotsStream = _createBookedSlotsStream();
     });
   }
+
+  void _refreshAvailability() => _selectDate(_selectedDate!);
 
   void _selectTime(String time, bool isUnavailable) {
     if (isUnavailable) {
@@ -282,21 +235,25 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
       return;
     }
 
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (context) {
-          return BookingConfirmationScreen(
-            salon: widget.salon,
-            selectedServices: widget.selectedServices,
-            selectedHairstyle: widget.selectedHairstyle,
-            selectedBarber: widget.selectedBarber,
-            useAnyBarber: widget.useAnyBarber,
-            selectedDate: _selectedDate!,
-            selectedTime: _selectedTime!,
-          );
-        },
-      ),
-    );
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (context) {
+              return BookingConfirmationScreen(
+                salon: widget.salon,
+                selectedServices: widget.selectedServices,
+                selectedHairstyle: widget.selectedHairstyle,
+                selectedBarber: widget.selectedBarber,
+                useAnyBarber: widget.useAnyBarber,
+                selectedDate: _selectedDate!,
+                selectedTime: _selectedTime!,
+              );
+            },
+          ),
+        )
+        .then((_) {
+          if (mounted) _refreshAvailability();
+        });
   }
 
   @override
@@ -420,6 +377,11 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
               ],
             ),
           ),
+          IconButton(
+            tooltip: 'Làm mới giờ trống',
+            onPressed: _refreshAvailability,
+            icon: const Icon(Icons.refresh, color: Colors.white),
+          ),
         ],
       ),
     );
@@ -504,7 +466,7 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
           const _SectionTitle(
             icon: Icons.schedule_rounded,
             title: 'Chọn giờ',
-            subtitle: 'Giờ màu xám là thời gian nhân viên đã bận',
+            subtitle: 'Giờ màu xám chưa có ca phù hợp hoặc không đủ giờ trống',
           ),
           const SizedBox(height: 15),
           if (snapshot.connectionState == ConnectionState.waiting)
@@ -592,9 +554,7 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
     );
   }
 
-  Widget _buildTimeGroups(
-    Map<String, List<DateTime>> bookedSlotsByBarber,
-  ) {
+  Widget _buildTimeGroups(Map<String, List<DateTime>> bookedSlotsByBarber) {
     final morning = <String>[];
     final afternoon = <String>[];
     final evening = <String>[];
@@ -609,11 +569,9 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
       }
     }
     final suggested = _availableTimeSlots.cast<String?>().firstWhere(
-          (time) =>
-              time != null &&
-              !_isUnavailableTime(time, bookedSlotsByBarber),
-          orElse: () => null,
-        );
+      (time) => time != null && !_isUnavailableTime(time, bookedSlotsByBarber),
+      orElse: () => null,
+    );
     return Column(
       children: [
         _timeGroup(
@@ -662,8 +620,8 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
         final columns = constraints.maxWidth >= 820
             ? 6
             : constraints.maxWidth >= 560
-                ? 4
-                : 3;
+            ? 4
+            : 3;
         return Container(
           padding: const EdgeInsets.all(13),
           decoration: BoxDecoration(
@@ -709,22 +667,22 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
                   final suggested = time == suggestedTime;
                   return InkWell(
                     borderRadius: BorderRadius.circular(12),
-                    onTap: () => _selectTime(time, unavailable),
+                    onTap: unavailable ? null : () => _selectTime(time, false),
                     child: Container(
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
                         color: unavailable
                             ? const Color(0xFF263647)
                             : selected
-                                ? _gold
-                                : Colors.transparent,
+                            ? _gold
+                            : Colors.transparent,
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(
                           color: selected
                               ? _gold
                               : suggested && !unavailable
-                                  ? _gold
-                                  : const Color(0x66798AA0),
+                              ? _gold
+                              : const Color(0x66798AA0),
                           width: selected ? 2 : 1,
                         ),
                       ),
@@ -755,8 +713,8 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
                               color: unavailable
                                   ? _muted
                                   : selected
-                                      ? _ink
-                                      : Colors.white,
+                                  ? _ink
+                                  : Colors.white,
                               fontWeight: FontWeight.w800,
                               decoration: unavailable
                                   ? TextDecoration.lineThrough
@@ -777,7 +735,9 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
   }
 
   Widget _summaryPanel(String barberName, bool selectedTimeUnavailable) {
-    final services = widget.selectedServices.map((service) => service.name).join(', ');
+    final services = widget.selectedServices
+        .map((service) => service.name)
+        .join(', ');
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: _panelDecoration(),
@@ -877,7 +837,10 @@ class _DateTimeSelectionScreenState extends State<DateTimeSelectionScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(label, style: const TextStyle(color: _muted, fontSize: 12)),
+                Text(
+                  label,
+                  style: const TextStyle(color: _muted, fontSize: 12),
+                ),
                 const SizedBox(height: 3),
                 Text(
                   value,

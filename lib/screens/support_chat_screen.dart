@@ -20,7 +20,8 @@ class SupportChatScreen extends StatefulWidget {
   State<SupportChatScreen> createState() => _SupportChatScreenState();
 }
 
-class _SupportChatScreenState extends State<SupportChatScreen> {
+class _SupportChatScreenState extends State<SupportChatScreen>
+    with WidgetsBindingObserver {
   static const Color _ink = Color(0xFF090E14);
   static const Color _panel = Color(0xFF111923);
   static const Color _gold = Color(0xFFF0C36A);
@@ -29,6 +30,7 @@ class _SupportChatScreenState extends State<SupportChatScreen> {
   final TextEditingController _messageController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   bool _isSending = false;
+  Timestamp? _readThrough;
 
   User? get _currentUser => FirebaseAuth.instance.currentUser;
 
@@ -40,26 +42,37 @@ class _SupportChatScreenState extends State<SupportChatScreen> {
   @override
   void initState() {
     super.initState();
-    _markConversationRead();
+    WidgetsBinding.instance.addObserver(this);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _messageController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
-  Future<void> _markConversationRead() async {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) setState(() {});
+  }
+
+  Future<void> _markConversationRead(Timestamp seenThrough) async {
     if (_customerId.isEmpty) return;
     try {
-      await _chatReference.set({
-        'userId': _customerId,
-        if (widget.isAdminMode) 'unreadForAdmin': false,
-        if (!widget.isAdminMode) 'unreadForUser': false,
-      }, SetOptions(merge: true));
+      await FirebaseFirestore.instance.runTransaction((transaction) async {
+        final data = (await transaction.get(_chatReference)).data();
+        final field = widget.isAdminMode ? 'unreadForAdmin' : 'unreadForUser';
+        final latest = data?['lastMessageAt'];
+        if (data?[field] == true &&
+            latest is Timestamp &&
+            latest.compareTo(seenThrough) <= 0) {
+          transaction.update(_chatReference, {field: false});
+        }
+      });
     } catch (_) {
-      // Cuộc trò chuyện có thể chưa được tạo; lần gửi đầu tiên sẽ tạo dữ liệu.
+      if (_readThrough == seenThrough) _readThrough = null;
     }
   }
 
@@ -226,6 +239,16 @@ class _SupportChatScreenState extends State<SupportChatScreen> {
                       );
                     }
                     WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted) return;
+                      final latest = messages.last.data()['createdAt'];
+                      if (latest is Timestamp &&
+                          latest != _readThrough &&
+                          ModalRoute.of(context)?.isCurrent == true &&
+                          WidgetsBinding.instance.lifecycleState ==
+                              AppLifecycleState.resumed) {
+                        _readThrough = latest;
+                        _markConversationRead(latest);
+                      }
                       if (_scrollController.hasClients) {
                         _scrollController.jumpTo(
                           _scrollController.position.maxScrollExtent,
@@ -267,7 +290,9 @@ class _SupportChatScreenState extends State<SupportChatScreen> {
                               children: [
                                 if (!mine)
                                   Text(
-                                    senderRole == 'admin' ? 'Admin' : 'Khách hàng',
+                                    senderRole == 'admin'
+                                        ? 'Admin'
+                                        : 'Khách hàng',
                                     style: const TextStyle(
                                       color: _gold,
                                       fontSize: 12,
@@ -286,7 +311,9 @@ class _SupportChatScreenState extends State<SupportChatScreen> {
                                 Text(
                                   _formatTime(data['createdAt'] as Timestamp?),
                                   style: TextStyle(
-                                    color: mine ? Colors.white54 : Colors.black45,
+                                    color: mine
+                                        ? Colors.white54
+                                        : Colors.black45,
                                     fontSize: 10,
                                   ),
                                 ),
