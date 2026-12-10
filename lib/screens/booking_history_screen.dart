@@ -432,7 +432,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     } on BookingConflictException catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message), backgroundColor: Colors.orange),
+        SnackBar(content: Text('Cập nhật dịch vụ thất bại: ${error.message}'), backgroundColor: Colors.red),
       );
     } on StateError catch (error) {
       if (!mounted) return;
