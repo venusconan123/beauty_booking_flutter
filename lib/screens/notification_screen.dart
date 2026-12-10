@@ -127,7 +127,7 @@ class _NotificationScreenState extends State<NotificationScreen>
       'booking_completed' => 'Hoàn thành dịch vụ thành công',
       'booking_cancelled' => 'Hủy lịch hẹn thành công',
       'booking_services_updated' => 'Cập nhật dịch vụ thành công',
-      _ => _notificationTitle(data),
+      _ => data['title']?.toString() ?? 'Thông báo mới',
     };
   }
 
@@ -144,7 +144,7 @@ class _NotificationScreenState extends State<NotificationScreen>
       'booking_cancelled' => '$place đã được hủy thành công.',
       'booking_services_updated' =>
         'Dịch vụ trong $place đã được cập nhật thành công. Tổng tiền và thời lượng đã được tính lại.',
-      _ => _notificationMessage(data),
+      _ => data['message']?.toString() ?? '',
     };
   }
 
