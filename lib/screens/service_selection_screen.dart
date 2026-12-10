@@ -200,12 +200,18 @@ class _ServiceSelectionScreenState extends State<ServiceSelectionScreen> {
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
                   itemCount: _availableServices.length,
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: columns,
-                    crossAxisSpacing: 14,
-                    mainAxisSpacing: 14,
-                    childAspectRatio: columns == 1 ? 2.85 : 2.45,
-                  ),
+                  gridDelegate: columns == 1
+                      ? const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 1,
+                          mainAxisSpacing: 14,
+                          mainAxisExtent: 126,
+                        )
+                      : const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          crossAxisSpacing: 14,
+                          mainAxisSpacing: 14,
+                          childAspectRatio: 2.45,
+                        ),
                   itemBuilder: (context, index) {
                     return _serviceCard(_availableServices[index]);
                   },
