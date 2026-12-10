@@ -280,7 +280,7 @@ class _NotificationScreenState extends State<NotificationScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      data['title']?.toString() ?? 'Thông báo mới',
+                      _notificationTitle(data),
                       style: const TextStyle(
                         color: Colors.white,
                         fontSize: 16,
@@ -299,7 +299,7 @@ class _NotificationScreenState extends State<NotificationScreen>
                     ],
                     const SizedBox(height: 7),
                     Text(
-                      data['message']?.toString() ?? '',
+                      _notificationMessage(data),
                       style: const TextStyle(color: _muted, height: 1.45),
                     ),
                     const SizedBox(height: 9),
