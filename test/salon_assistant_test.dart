@@ -39,6 +39,68 @@ Map<String, dynamic> responseData() => {
 
 void main() {
   testWidgets(
+    'history response shows completed services and keeps selected employee for a follow-up',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 1100);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final data = responseData();
+      data['recommendationKind'] = 'history';
+      data['services'] = [];
+      data['recommendations'] = [];
+      data['context'] = {
+        'topic': 'history',
+        'employeeId': 'busy',
+        'employeeName': 'Võ Thành',
+        'serviceIds': ['perm'],
+      };
+      data['message'] = 'Hệ thống ghi nhận Võ Thành đã hoàn thành 2 lịch hẹn.';
+      data['employeeHistory'] = [
+        {
+          'employeeId': 'busy',
+          'name': 'Võ Thành',
+          'completedAppointments': 2,
+          'scope': 'toàn bộ lịch sử được ghi nhận',
+          'partial': false,
+          'services': [
+            {'name': 'Uốn tóc', 'count': 2},
+          ],
+        },
+      ];
+      data['suggestedQuestions'] = ['Võ Thành làm ca nào ngày mai?'];
+      final contexts = <Map<String, dynamic>>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SalonAssistantScreen(
+            ask: (question, context, history) async {
+              contexts.add(Map.of(context));
+              return SalonAssistantReply.fromMap(data);
+            },
+          ),
+        ),
+      );
+      await tester.enterText(
+        find.byType(TextField),
+        'Võ Thành đã làm dịch vụ nào chưa?',
+      );
+      await tester.tap(find.byTooltip('Gửi câu hỏi'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Uốn tóc: 2 lượt'));
+      await tester.pumpAndSettle();
+      expect(find.text('Lịch sử phục vụ · Võ Thành'), findsOneWidget);
+      expect(find.text('Uốn tóc: 2 lượt'), findsOneWidget);
+      expect(find.text('Chọn giờ và đặt lịch'), findsNothing);
+      await tester.ensureVisible(find.text('Võ Thành làm ca nào ngày mai?'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Võ Thành làm ca nào ngày mai?'));
+      await tester.pumpAndSettle();
+      expect(contexts.last['employeeId'], 'busy');
+      expect(contexts.last['employeeName'], 'Võ Thành');
+      expect(tester.takeException(), isNull);
+    },
+  );
+  testWidgets(
     'expertise cards and follow-up suggestions never imply staff are busy or booked',
     (tester) async {
       tester.view.physicalSize = const Size(360, 1000);

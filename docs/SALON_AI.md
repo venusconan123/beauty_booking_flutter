@@ -139,3 +139,40 @@ cần xem tóc thực tế để điều chỉnh; không nhận diện khuôn m�
 
 App chạy từ source cần Hot Restart để hiện nút mới. APK hoặc web đã build trước
 bản sửa cần build lại. Việc deploy Worker không tự cập nhật app đã cài.
+
+## Cập nhật hội thoại nhân viên — 20/11/2026
+
+- Phân biệt chuyên môn trong hồ sơ, kinh nghiệm tổng quát, đánh giá thật và
+  dịch vụ đã hoàn thành. Số năm kinh nghiệm không được suy diễn thành số năm
+  làm riêng một dịch vụ.
+- Giữ người đang được hỏi qua các câu như “anh ấy”, “người đầu tiên”,
+  “trong hôm nay”, “cắt tóc thì sao?”. Tên nhân viên được đối chiếu lại với
+  hồ sơ Firebase; câu mơ hồ sẽ hỏi lại.
+- “Võ Thành đã làm dịch vụ nào chưa?” tra lịch hoàn thành của đúng nhân viên
+  trên Firebase thật, tổng hợp số lịch và số lượt theo dịch vụ. Có thể hỏi
+  toàn bộ, hôm nay, hôm qua, tuần này, tháng này, ngày hoặc khoảng ngày cụ thể.
+  Các khoảng thời gian chưa hỗ trợ sẽ yêu cầu làm rõ.
+- Chỉ lấy các trường cần tổng hợp, tối đa 500 lịch của một nhân viên. Khi
+  vượt giới hạn, trả kết quả một phần và ghi “ít nhất”, không coi là tổng đầy đủ.
+  Loại lịch hủy, đang phục vụ, dữ liệu demo và lịch có thời gian không hợp lệ.
+  Dịch vụ cũ không đối chiếu được với danh mục hiện tại được ghi rõ là chưa
+  phân loại; không suy đoán tên dịch vụ.
+- Không gửi tên khách, điện thoại, email, mã lịch hay thông tin thanh toán
+  cho mô hình hoặc hiển thị trong phần lịch sử. Không có bản ghi không đồng
+  nghĩa nhân viên chưa từng làm dịch vụ trong nghề.
+- Hồ sơ và lịch sử trả bằng dữ kiện đã kiểm chứng, không cần lượt AI để
+  diễn đạt lại số liệu. Giữ nguyên binding/model Cloudflare và cấu hình hạn mức.
+
+Kiểm tra online riêng: `node tools/check-salon-assistant-history-online.cjs`.
+Script chỉ đọc dữ liệu nghiệp vụ, tạo tài khoản Auth tạm và xóa trong `finally`.
+
+So sánh nhân viên: “Nhân viên nào hoàn thành nhiều dịch vụ nhất?” dùng số lượt
+dịch vụ thực tế trong các lịch hoàn thành, không chuyển thành chọn dịch vụ đặt
+lịch. “Tất cả”, “tất cả dịch vụ”, “cắt tóc thì sao?”, “trong hôm nay” giữ đúng
+ngữ cảnh so sánh; “cả ba chi nhánh” mở phạm vi chi nhánh. Ngày mặc định trên
+bộ chọn đặt lịch không tự giới hạn lịch sử; phạm vi luôn được ghi trong câu trả
+lời. Có thể hỏi riêng số lịch hẹn thay cho số lượt dịch vụ. Đồng hạng được ghi
+rõ; dữ liệu thiếu/vượt giới hạn không được kết luận là người đứng đầu tuyệt đối.
+Giới hạn một lần so sánh: 25 hồ sơ đang hoạt động, 500 lịch mỗi hồ sơ; không đưa
+thông tin riêng của khách hàng vào kết quả và không tốn lượt suy luận AI cho
+các câu thống kê nhận diện được trực tiếp.

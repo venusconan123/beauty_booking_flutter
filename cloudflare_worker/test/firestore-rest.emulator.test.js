@@ -12,6 +12,7 @@ const restAuth = new RestAuth({ projectId, baseUrl: 'http://127.0.0.1:9199/ident
 const { createSchedulingHandlers, dayStart } = require('./src/scheduling');
 const { createStaffHandlers } = require('./src/staff');
 const { createReviewRatingHandlers } = require('./src/review_ratings');
+const { completedServices } = require('./src/advisor_employee');
 let now = Date.UTC(2030, 0, 1), serial = 0;
 const request = (uid, data) => ({ auth: { uid }, data: { ...data, requestId: data.requestId || `rest-${++serial}` } });
 const api = (hints = {}) => createSchedulingHandlers(new RestFirestore({ ...config, hints }), restAuth, { clock: () => now });
@@ -30,6 +31,78 @@ before(async () => {
   await sdk.doc('services/rest-cut').set({ name: 'REST cut', price: 110000, durationMinutes: 50, isActive: true });
 });
 after(async () => { if (app) await require('firebase-admin/app').deleteApp(app); });
+
+test('REST adapter: employee service history projects out customer data and aggregates real completed rows', { skip: !enabled }, async () => {
+  const employee = { id: 'rest-history-employee', name: 'Võ Thành' };
+  await sdk.doc(`bookings/rest-history-real`).set({ barberId: employee.id, salonId: 'salon_01', status: 'completed',
+    userPhone: 'PRIVATE_PHONE', userName: 'PRIVATE_NAME', payment: { private: 'PRIVATE_RECEIPT' },
+    appointmentAt: require('firebase-admin/firestore').Timestamp.fromMillis(dayStart('2029-12-31') + 540 * 60000),
+    services: [{ id: 'rest-cut', name: 'REST cut', price: 110000 }] });
+  await sdk.doc('bookings/rest-history-cancelled').set({ barberId: employee.id, status: 'cancelled' });
+  const db = new RestFirestore(config);
+  const projected = await db.collection('bookings').where('barberId', '==', employee.id).select('status').limit(1).get();
+  assert.equal(projected.docs.length, 1);
+  assert.deepEqual(Object.keys(projected.docs[0].data()), ['status']);
+  const txRows = await db.runTransaction(tx => tx.get(db.collection('bookings').where('barberId', '==', employee.id).select('status').limit(1)));
+  assert.equal(txRows.docs.length, 1);
+  const summary = await completedServices(db, employee, [{ id: 'rest-cut', name: 'REST cut' }], {
+    now: Date.UTC(2030, 0, 1), period: { from: null, through: null, label: 'toàn bộ' }, branchIds: ['salon_01'],
+  });
+  assert.equal(summary.completedAppointments, 1);
+  assert.deepEqual(summary.services, [{ serviceId: 'rest-cut', name: 'REST cut', count: 1 }]);
+  assert.ok(!JSON.stringify(summary).includes('PRIVATE'));
+});
+
+test('REST adapter: customers can add and remove services on future unpaid bookings', { skip: !enabled }, async () => {
+  now = Date.UTC(2030, 0, 1);
+  const date = '2030-01-07';
+  const appointmentAt = dayStart(date) + 540 * 60000;
+  await sdk.doc('services/rest-extra').set({ name: 'REST wash', price: 60000, durationMinutes: 20, isActive: true });
+  const voucherRef = sdk.doc('users/rest-customer/vouchers/rest-edit-voucher');
+  await voucherRef.set({ isActive: true, isUsed: false, discountPercent: 10, minOrderAmount: 100000 });
+  await api().saveShifts(request('rest-admin', { employeeId: 'rest-employee', salonId: 'salon_01',
+    dates: [date], startMinute: 420, endMinute: 1320 }));
+  for (const withVoucher of [false, true]) {
+    const created = await api().createBooking(request('rest-customer', {
+      barberId: 'rest-employee', salonId: 'salon_01', serviceIds: ['rest-cut'],
+      appointmentAt: appointmentAt + (withVoucher ? 120 : 0) * 60000,
+      userPhone: '0901234567', paymentChoice: 'pay_later',
+      vouchers: withVoucher ? [{ id: 'rest-edit-voucher', isPersonal: true }] : [],
+    }));
+    const ref = sdk.doc(`bookings/${created.bookingId}`);
+    const original = (await ref.get()).data();
+    const edit = (serviceIds) => request('rest-customer', { bookingId: ref.id, serviceIds });
+    const add = edit(['rest-cut', 'rest-extra']);
+    const result = await api().updateBookingServices(add);
+    assert.deepEqual(await api().updateBookingServices(add), result);
+    const added = (await ref.get()).data();
+    assert.deepEqual(added.serviceIds, ['rest-cut', 'rest-extra']);
+    assert.equal(added.totalDurationMinutes, 70);
+    assert.equal(added.totalPrice, withVoucher ? 153000 : 170000);
+    assert.equal(added.payment.amount, added.totalPrice);
+    assert.equal(added.slotIds.length, 3);
+    assert.equal(added.appointmentAt.toMillis(), original.appointmentAt.toMillis());
+    assert.equal(added.barberId, original.barberId);
+    assert.equal(added.salonId, original.salonId);
+    assert.equal(added.status, 'confirmed');
+    if (withVoucher) {
+      await assert.rejects(api().updateBookingServices(edit(['rest-extra'])), error => error.code === 'failed-precondition');
+      assert.deepEqual((await ref.get()).data(), added);
+    }
+    await api().updateBookingServices(edit(['rest-cut']));
+    const reduced = (await ref.get()).data();
+    assert.deepEqual(reduced.serviceIds, ['rest-cut']);
+    assert.equal(reduced.totalPrice, original.totalPrice);
+    assert.equal(reduced.totalDurationMinutes, 50);
+    assert.equal(reduced.payment.amount, original.totalPrice);
+    assert.deepEqual(reduced.vouchers, original.vouchers);
+    assert.deepEqual(reduced.slotIds, original.slotIds);
+    assert.equal((await sdk.doc(`booking_slots/${added.slotIds[2]}`).get()).data().state, 'released');
+    await ref.update({ 'payment.status': 'pending' });
+    await assert.rejects(api().updateBookingServices(edit(['rest-cut', 'rest-extra'])), error => error.code === 'failed-precondition');
+  }
+  assert.equal((await voucherRef.get()).data().isUsed, true);
+});
 
 test('REST adapter: Auth provisioning, booking, assigned staff, one admin receipt and immutable audit', { skip: !enabled }, async () => {
   const staff = createStaffHandlers(new RestFirestore(config), restAuth);
@@ -80,7 +153,7 @@ test('REST adapter: Auth provisioning, booking, assigned staff, one admin receip
   const query = await new RestFirestore(config).collection('bookings').where('barberId', '==', 'rest-employee').get();
   assert.equal(query.docs.find((row) => row.id === created.bookingId).data().payment.status, 'paid');
 });
-test('REST adapter: same-day swap exchanges both employees and bumps each day guard once', { skip: !enabled }, async () => {
+test('REST adapter: same-day swap exchanges shift hours and bumps each day guard once', { skip: !enabled }, async () => {
   now = Date.UTC(2030, 0, 1);
   const date = '2030-01-04', workers = ['rest-swap-a', 'rest-swap-b'];
   for (const id of workers) await sdk.doc(`employees/${id}`).set({ name: id, salonId: 'salon_01', isActive: true });
@@ -91,11 +164,14 @@ test('REST adapter: same-day swap exchanges both employees and bumps each day gu
   }
   const before = await Promise.all(workers.map(async id => (await sdk.doc(`employee_days/${id}_${date}`).get()).data().version));
   const data = request('rest-admin', { shiftAId: shifts[0], shiftBId: shifts[1], revisionA: 1, revisionB: 1 });
-  const result = await api().swapShifts(data);
-  assert.deepEqual(await api().swapShifts(data), result);
+  const result = await api().swapShiftHours(data);
+  assert.deepEqual(await api().swapShiftHours(data), result);
   for (const [index, id] of shifts.entries()) {
     const saved = (await sdk.doc(`work_shifts/${id}`).get()).data();
-    assert.equal(saved.employeeId, workers[1 - index]);
+    assert.equal(saved.employeeId, workers[index]);
+    assert.equal(saved.shiftCode, index ? 'S' : 'C');
+    assert.equal(saved.startMinute, index ? 420 : 840);
+    assert.equal(saved.endMinute, index ? 900 : 1320);
     assert.equal(saved.dateKey, date);
     assert.equal(saved.revision, 2);
     assert.equal((await sdk.doc(`employee_days/${workers[index]}_${date}`).get()).data().version, before[index] + 1);

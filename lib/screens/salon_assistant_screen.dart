@@ -175,6 +175,9 @@ class _SalonAssistantScreenState extends State<SalonAssistantScreen> {
             if (periods.isNotEmpty) Text('Ca làm: $periods'),
             if (reply.recommendationKind == 'expertise')
               const Text('Gợi ý theo chuyên môn · Chưa kiểm tra lịch làm'),
+            if (reply.recommendationKind == 'profile' &&
+                employee['skills'] is List)
+              Text('Chuyên môn: ${(employee['skills'] as List).join(', ')}'),
             if (matches.isNotEmpty)
               Text('Chuyên môn phù hợp: ${matches.join(', ')}')
             else if (reply.services.isNotEmpty)
@@ -214,6 +217,41 @@ class _SalonAssistantScreenState extends State<SalonAssistantScreen> {
                 label: const Text('Chọn giờ và đặt lịch'),
               ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _serviceHistory(Map<String, dynamic> summary) {
+    final services = (summary['services'] as List? ?? []).whereType<Map>();
+    return Card(
+      margin: const EdgeInsets.only(top: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Lịch sử phục vụ · ${summary['name']}',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 6),
+            Text('${summary['scope']}'),
+            Text(
+              '${summary['partial'] == true ? 'Ít nhất ' : ''}${summary['completedAppointments']} lịch hoàn thành',
+            ),
+            if (summary['completedServiceCount'] is num)
+              Text(
+                '${summary['completedServiceCount']} lượt dịch vụ đã ghi nhận',
+              ),
+            for (final service in services)
+              Text('${service['name']}: ${service['count']} lượt'),
+            const SizedBox(height: 6),
+            const Text(
+              'Dữ liệu tổng hợp từ ứng dụng, không hiển thị thông tin khách hàng.',
+              style: TextStyle(fontSize: 12, color: Colors.blueGrey),
+            ),
           ],
         ),
       ),
@@ -471,6 +509,8 @@ class _SalonAssistantScreenState extends State<SalonAssistantScreen> {
                                 if (entry.reply case final reply?) ...[
                                   for (final employee in reply.recommendations)
                                     _recommendation(reply, employee),
+                                  for (final summary in reply.employeeHistory)
+                                    _serviceHistory(summary),
                                   const SizedBox(height: 8),
                                   Row(
                                     children: [

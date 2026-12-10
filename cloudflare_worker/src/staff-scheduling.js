@@ -6,11 +6,11 @@ import { RestFirestore, rosterHints } from './firestore-rest.js';
 
 const PROJECT = 'men-hair-booking';
 const METHODS = new Set(['linkStaffAccount', 'createStaffAccount', 'setStaffAccountActive',
-  'saveRoster', 'saveShifts', 'cancelShift', 'swapShifts', 'createBooking',
+  'saveRoster', 'saveShifts', 'cancelShift', 'swapShifts', 'swapShiftHours', 'createBooking',
   'updateBookingServices', 'changeBookingStatus', 'recordBookingPayment',
   'getAvailability', 'listBookableStaff', 'releaseStaleSlots', 'getBarberRatings', 'askSalonAssistant']);
 const STATUS = { 'invalid-argument': 400, unauthenticated: 401, 'permission-denied': 403,
-  'not-found': 404, 'already-exists': 409, 'failed-precondition': 412, 'resource-exhausted': 429, unavailable: 503 };
+  'not-found': 404, aborted: 409, 'already-exists': 409, 'failed-precondition': 412, 'resource-exhausted': 429, unavailable: 503 };
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status,
   headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 

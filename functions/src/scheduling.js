@@ -298,7 +298,7 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
       if (snapshots.some((s) => !s.exists)) fail('not-found', 'Ca không còn tồn tại.');
       const [a, b] = snapshots.map((s) => ({ ...s.data(), id: s.id }));
       if (a.status !== 'scheduled' || b.status !== 'scheduled' || a.revision !== data.revisionA || b.revision !== data.revisionB) fail('aborted', 'Ca đã thay đổi; hãy tải lại.');
-      if (a.employeeId === b.employeeId) fail('invalid-argument', 'Đổi A/B cần hai nhân viên khác nhau; hai ca có thể cùng ngày.');
+      if (a.employeeId === b.employeeId) fail('invalid-argument', 'Chọn ca của hai nhân viên khác nhau; hai ca có thể cùng ngày.');
       if ([a.dateKey, b.dateKey].some((date) => date < dateKey(clock()))) fail('failed-precondition', 'Không đổi ca của ngày đã qua.');
       const cache = new Map();
       for (const employee of [a.employeeId, b.employeeId]) for (const date of new Set([a.dateKey, b.dateKey])) {
@@ -306,15 +306,21 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
         if (!day.active) fail('failed-precondition', 'Nhân viên không còn hoạt động.');
         if (day.bookings.length) fail('failed-precondition', 'Cả hai nhân viên phải không có lịch hẹn còn hiệu lực trong các ngày được chọn, tại mọi chi nhánh.');
       }
-      const nextA = { ...a, employeeId: b.employeeId, revision: a.revision + 1 };
-      const nextB = { ...b, employeeId: a.employeeId, revision: b.revision + 1 };
+      const changes = [[a, b], [b, a]].map(([current, incoming]) => ({
+        shiftCode: incoming.shiftCode ?? null,
+        startMinute: incoming.startMinute,
+        endMinute: incoming.endMinute,
+        revision: current.revision + 1,
+      }));
+      const [nextA, nextB] = [a, b].map((shift, index) => ({ ...shift, ...changes[index] }));
+      for (const shift of [nextA, nextB]) validateShift(shift);
       for (const [key, day] of cache) {
         const shifts = day.shifts.filter((s) => s.id !== a.id && s.id !== b.id);
         for (const s of [nextA, nextB]) if (key === `${s.employeeId}_${s.dateKey}`) shifts.push(s);
         ensureSchedule(day, shifts);
       }
-      for (const [index, next] of [nextA, nextB].entries()) tx.update(refs[index], {
-        employeeId: next.employeeId, revision: next.revision, updatedBy: user.uid, updatedAt: FieldValue.serverTimestamp(),
+      for (const [index, change] of changes.entries()) tx.update(refs[index], {
+        ...change, updatedBy: user.uid, updatedAt: FieldValue.serverTimestamp(),
       });
       guards(tx, cache); audit(tx, 'shift.swap', user.uid, [a, b], [nextA, nextB]);
       return finishOperation(tx, op, { shiftIds: refs.map((r) => r.id) });
@@ -449,6 +455,37 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
       return finishOperation(tx, op, { bookingId: ref.id });
     });
   }
+  function bookingEditDiscount(booking, price) {
+    const ids = booking.voucherIds ?? [];
+    const saved = booking.vouchers ?? [];
+    if (!Array.isArray(ids) || !Array.isArray(saved) || ids.length !== saved.length ||
+        ids.length > 2 || new Set(ids).size !== ids.length ||
+        (!ids.length && ((booking.discountAmount ?? 0) !== 0 || booking.voucher))) {
+      fail('failed-precondition', 'Không thể xác minh voucher trên lịch hẹn này.');
+    }
+    let discount = 0;
+    let originalDiscount = 0;
+    for (const key of ids) {
+      const voucher = saved.find((entry) => entry?.id === key);
+      if (booking.schemaVersion !== 2 || !voucher ||
+          !Number.isSafeInteger(voucher.minOrderAmount) || voucher.minOrderAmount < 0 ||
+          !Number.isInteger(voucher.discountPercent) || voucher.discountPercent <= 0 ||
+          voucher.discountPercent > 100 || !Number.isSafeInteger(booking.originalPrice) ||
+          booking.originalPrice < voucher.minOrderAmount) {
+        fail('failed-precondition', 'Không thể xác minh voucher trên lịch hẹn này.');
+      }
+      if (price < voucher.minOrderAmount) {
+        fail('failed-precondition', 'Tổng dịch vụ mới chưa đạt mức tối thiểu của voucher đã dùng.');
+      }
+      originalDiscount += Math.floor(booking.originalPrice * voucher.discountPercent / 100);
+      discount += Math.floor(price * voucher.discountPercent / 100);
+    }
+    if (ids.length && originalDiscount !== booking.discountAmount) {
+      fail('failed-precondition', 'Không thể xác minh số tiền giảm của lịch hẹn này.');
+    }
+    if (discount >= price) fail('failed-precondition', 'Tổng thanh toán phải lớn hơn 0.');
+    return discount;
+  }
   async function updateBookingServices(request) {
     const user = await identity(request); const data = request.data ?? {};
     return db.runTransaction(async (tx) => {
@@ -458,17 +495,19 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
       if (!snap.exists) fail('not-found', 'Không tìm thấy lịch hẹn.');
       const old = snap.data();
       if (old.userId !== user.uid) fail('permission-denied', 'Không được sửa lịch của người khác.');
-      if (!['pending', 'confirmed'].includes(old.status) || old.payment?.status !== 'unpaid' || (old.voucherIds ?? []).length) fail('failed-precondition', 'Lịch hẹn không còn được đổi dịch vụ.');
+      if (!['pending', 'confirmed'].includes(old.status) || old.payment?.status !== 'unpaid') fail('failed-precondition', 'Chỉ có thể sửa lịch chờ phục vụ, chưa thanh toán.');
       const start = milliseconds(old.appointmentAt); if (start === null || start <= clock()) fail('failed-precondition', 'Lịch hẹn đã đến giờ.');
       const cache = new Map(); const day = await loadDay(tx, old.barberId, dateKey(start), cache);
       const items = await catalog(tx, data.serviceIds);
       const slots = await tx.get(db.collection('booking_slots').where('bookingId', '==', ref.id));
       if (!day.active || !available(day.shifts, day.bookings, old.salonId, start, items.minutes, ref.id)) fail('failed-precondition', 'Ca làm hoặc giờ trống không đủ cho dịch vụ mới.');
+      const discount = bookingEditDiscount(old, items.price);
+      const total = items.price - discount;
       const next = { ...old, services: items.services, serviceIds: data.serviceIds, totalDurationMinutes: items.minutes,
-        originalPrice: items.price, totalPrice: items.price, discountAmount: 0, payment: { ...old.payment, amount: items.price } };
+        originalPrice: items.price, totalPrice: total, discountAmount: discount, payment: { ...old.payment, amount: total } };
       const slotIds = writeSlots(tx, ref.id, next, slots.docs);
       tx.update(ref, { services: next.services, serviceIds: next.serviceIds, totalDurationMinutes: next.totalDurationMinutes,
-        originalPrice: next.originalPrice, totalPrice: next.totalPrice, discountAmount: 0, payment: next.payment,
+        originalPrice: next.originalPrice, totalPrice: next.totalPrice, discountAmount: next.discountAmount, payment: next.payment,
         slotIds, updatedAt: FieldValue.serverTimestamp() });
       guards(tx, cache); audit(tx, 'booking.services', user.uid, old, next);
       return finishOperation(tx, op, { bookingId: ref.id });
@@ -658,6 +697,6 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
       return { count: release.length };
     });
   }
-  return { saveRoster, saveShifts, cancelShift, swapShifts, createBooking, updateBookingServices, changeBookingStatus, recordBookingPayment, getAvailability, listBookableStaff, releaseStaleSlots };
+  return { saveRoster, saveShifts, cancelShift, swapShifts, swapShiftHours: swapShifts, createBooking, updateBookingServices, changeBookingStatus, recordBookingPayment, getAvailability, listBookableStaff, releaseStaleSlots };
 }
 module.exports = { createSchedulingHandlers, dateKey, dayStart };

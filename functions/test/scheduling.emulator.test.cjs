@@ -494,22 +494,18 @@ test('roster: concurrent booking versus OFF cannot commit inconsistent results',
   assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
 });
 
-test('roster: concurrent cross-branch assignments and A/B target OFF are protected', async () => {
+test('roster: concurrent cross-branch assignments are protected and a swap preserves OFF on a different date', async () => {
   const e = await employee();
   const results = await Promise.allSettled([roster([cell(e)]), roster([cell(e)], work, { salonId: 'salon_02' })]);
   assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
   const aId = await employee(), bId = await employee();
-  const a = await shift(aId), b = await shift(bId, d2);
-  await roster([cell(aId, d2)]);
-  await assert.rejects(handlers.swapShifts(admin({ shiftAId: a.id, shiftBId: b.id, revisionA: 1, revisionB: 1 })), (error) => {
-    assert.equal(error.code, 'already-exists');
-    for (const text of [aId, '03/01/2030', 'OFF', '00:00–24:00', '09:00–17:00', '30Shine 345 Nguyễn Văn Linh']) {
-      assert.ok(error.message.includes(text), text);
-    }
-    return true;
-  });
-  assert.equal((await readShift(a.id)).data().employeeId, aId);
-  assert.equal((await readShift(b.id)).data().employeeId, bId);
+  const a = await shift(aId), b = await shift(bId, d2, { startMinute: 840, endMinute: 1320 });
+  const off = (await roster([cell(aId, d2)])).shiftIds[0];
+  const before = (await readShift(off)).data();
+  await handlers.swapShifts(admin({ shiftAId: a.id, shiftBId: b.id, revisionA: 1, revisionB: 1 }));
+  assert.equal((await readShift(a.id)).data().startMinute, 840);
+  assert.equal((await readShift(b.id)).data().startMinute, 540);
+  assert.deepEqual((await readShift(off)).data(), before);
 });
 
 test('roster Rules: anonymous/foreign reads and all direct mutations fail closed', async () => {
@@ -619,19 +615,27 @@ test('A/B rejects EACH of A/day1, A/day2, B/day1, B/day2, even at another branch
 });
 
 test('A/B swaps both shifts atomically, rejects overlapping target shifts and stale versions', async () => {
-  const aId = await employee(); const bId = await employee(); const a = await shift(aId); const b = await shift(bId, d2);
-  const clash = await shift(aId, d2, { startMinute: 900, endMinute: 1080, salonId: 'salon_03' });
+  const aId = await employee(); const bId = await employee(); const a = await shift(aId, d1, { shiftCode: 'S', startMinute: 420, endMinute: 900 });
+  const b = await shift(bId, d2, { shiftCode: 'C', startMinute: 840, endMinute: 1320, salonId: 'salon_02' });
+  const clash = await shift(aId, d1, { startMinute: 900, endMinute: 1080, salonId: 'salon_03' });
   await assert.rejects(handlers.swapShifts(admin({ shiftAId: a.id, shiftBId: b.id, revisionA: 1, revisionB: 1 })), (error) => {
     assert.equal(error.code, 'already-exists');
-    for (const text of [aId, '03/01/2030', '15:00–18:00', '09:00–17:00', '30Shine Sơn Trà (mô phỏng)', '30Shine 345 Nguyễn Văn Linh']) {
+    for (const text of [aId, '02/01/2030', '15:00–18:00', '14:00–22:00', '30Shine Sơn Trà (mô phỏng)', '30Shine 345 Nguyễn Văn Linh']) {
       assert.ok(error.message.includes(text), text);
     }
     return true;
   });
-  assert.equal((await readShift(a.id)).data().employeeId, aId);
+  assert.equal((await readShift(a.id)).data().revision, 1);
+  assert.equal((await readShift(b.id)).data().revision, 1);
   await handlers.cancelShift(admin({ shiftId: clash.id, expectedRevision: 1 }));
   await handlers.swapShifts(admin({ shiftAId: a.id, shiftBId: b.id, revisionA: 1, revisionB: 1 }));
-  assert.equal((await readShift(a.id)).data().employeeId, bId); assert.equal((await readShift(b.id)).data().employeeId, aId);
+  for (const [original, incoming] of [[a, b], [b, a]]) {
+    const saved = (await readShift(original.id)).data();
+    for (const key of ['employeeId', 'dateKey', 'salonId', 'status']) assert.equal(saved[key], original[key]);
+    for (const key of ['shiftCode', 'startMinute', 'endMinute']) assert.equal(saved[key], incoming[key]);
+    assert.equal(saved.revision, 2);
+  }
+  assert.equal((await readShift(clash.id)).data().status, 'cancelled');
   await denied(handlers.swapShifts(admin({ shiftAId: a.id, shiftBId: b.id, revisionA: 1, revisionB: 1 })), 'aborted');
 });
 
@@ -644,13 +648,13 @@ test('same-day A/B exchanges morning/evening shifts atomically within or across 
     const versions = await Promise.all(guards.map(async ref => (await ref.get()).data().version));
     const data = { shiftAId: a.id, shiftBId: b.id, revisionA: 1, revisionB: 1, requestId: `same-day-${++n}` };
     const result = await handlers.swapShifts(admin(data));
-    for (const [row, owner, old] of [[a, bId, a], [b, aId, b]]) {
+    for (const [row, incoming] of [[a, b], [b, a]]) {
       const saved = (await readShift(row.id)).data();
-      assert.equal(saved.employeeId, owner);
+      assert.equal(saved.employeeId, row.employeeId);
       assert.equal(saved.dateKey, d1);
-      assert.equal(saved.startMinute, old.startMinute);
-      assert.equal(saved.endMinute, old.endMinute);
-      assert.equal(saved.salonId, old.salonId);
+      assert.equal(saved.startMinute, incoming.startMinute);
+      assert.equal(saved.endMinute, incoming.endMinute);
+      assert.equal(saved.salonId, row.salonId);
       assert.equal(saved.revision, 2);
     }
     assert.deepEqual(await handlers.swapShifts(admin(data)), result);
@@ -692,8 +696,8 @@ test('same-day A/B permits completed/cancelled history but rejects another overl
     assert.equal((await readShift(b.id)).data().employeeId, bId);
     await handlers.cancelShift(admin({ shiftId: clash.id, expectedRevision: 1 }));
     await handlers.swapShifts(admin(data));
-    assert.equal((await readShift(a.id)).data().employeeId, bId);
-    assert.equal((await readShift(b.id)).data().employeeId, aId);
+    assert.equal((await readShift(a.id)).data().startMinute, b.startMinute);
+    assert.equal((await readShift(b.id)).data().startMinute, a.startMinute);
   }
 });
 
@@ -707,7 +711,7 @@ test('A/B still rejects two shifts belonging to one employee', async () => {
 test('concurrent booking vs cancel/edit/swap cannot both commit an inconsistent schedule', async () => {
   for (const mode of ['cancel', 'edit', 'swap', 'swapSameDay']) {
     const e = await employee(); const s = await shift(e); const other = await employee();
-    const b = await shift(other, mode === 'swapSameDay' ? d1 : d2, mode === 'swapSameDay' ? { startMinute: 720, endMinute: 1200 } : {});
+    const b = await shift(other, mode === 'swapSameDay' ? d1 : d2, { startMinute: 720, endMinute: 1200 });
     const mutation = () => mode === 'cancel' ? handlers.cancelShift(admin({ shiftId: s.id, expectedRevision: 1 })) :
       mode === 'edit' ? handlers.saveShifts(admin({ shiftId: s.id, expectedRevision: 1, employeeId: e,
         salonId: 'salon_01', dates: [d1], startMinute: 600, endMinute: 1020 })) :
@@ -715,7 +719,7 @@ test('concurrent booking vs cancel/edit/swap cannot both commit an inconsistent 
     const result = await Promise.allSettled([handlers.createBooking(customer(booking(e))), mutation()]);
     assert.equal(result.filter((r) => r.status === 'fulfilled').length, 1, mode);
     const current = (await readShift(s.id)).data();
-    if (result[0].status === 'fulfilled') assert.equal(current.employeeId, e);
+    if (result[0].status === 'fulfilled') assert.equal(current.revision, 1);
   }
 });
 

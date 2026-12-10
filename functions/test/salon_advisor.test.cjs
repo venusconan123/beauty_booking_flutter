@@ -8,26 +8,30 @@ const now = Date.parse('2026-11-13T07:00:00+07:00');
 const service = { id: 'perm', name: 'Uốn tóc', price: 250000, durationMinutes: 120, isActive: true };
 const intent = { topic: 'recommend', salonId: 'salon_01', dateKey: '2026-11-13', serviceIds: ['perm'] };
 function fixture(overrides = {}) {
-  const calls = { availability: [], prompts: [], collections: [] };
+  const calls = { availability: [], prompts: [], collections: [], queries: [] };
   const employees = {
     expert: { name: 'Thợ cắt', salonId: 'salon_01', skills: ['Cắt tóc'], experienceYears: 15, phone: 'PRIVATE_PHONE' },
     perm: { name: 'Thợ uốn', salonId: 'salon_02', skills: ['Uốn tóc', 'Nhuộm tóc'], experienceYears: 4, email: 'PRIVATE_EMAIL' },
     busy: { name: 'Thợ đang bận', salonId: 'salon_01', skills: ['Uốn tóc'], experienceYears: 20 },
     inactive: { name: 'Đã nghỉ việc', salonId: 'salon_01', isActive: false, skills: ['Uốn tóc'] },
   };
+  for (const [id, value] of Object.entries(overrides.employees || {})) employees[id] = { ...employees[id], ...value };
   const shifts = Object.keys(employees).map(employeeId => ({ employeeId, salonId: 'salon_01', dateKey: intent.dateKey, status: 'scheduled', startMinute: 420, endMinute: 900 }));
   if (overrides.noSkills) for (const value of Object.values(employees)) value.skills = [];
   const doc = (id, value) => ({ id, exists: value != null, data: () => value });
-  const query = (name, filters = []) => ({
-    where: (key, op, value) => { assert.equal(op, '=='); return query(name, [...filters, [key, value]]); },
-    get: async () => ({ docs: (name === 'services' ? [service, ...(overrides.includeCut ? [{ id: 'cut', name: 'Cắt tóc nam', price: 80000, durationMinutes: 30 }] : []), { ...service, id: 'disabled', isActive: false }] : name === 'hairstyles' ? [
+  const query = (name, filters = [], options = {}) => ({
+    where: (key, op, value) => { assert.equal(op, '=='); return query(name, [...filters, [key, value]], options); },
+    select: (...fields) => query(name, filters, { ...options, fields }),
+    limit: count => query(name, filters, { ...options, limit: count }),
+    get: async () => { calls.queries.push({ name, filters, ...options }); return { docs: (name === 'services' ? [service, ...(overrides.includeCut ? [{ id: 'cut', name: 'Cắt tóc nam', price: 80000, durationMinutes: 30 }] : []), { ...service, id: 'disabled', isActive: false }] : name === 'hairstyles' ? [
       { id: 'quiff', name: 'Modern Quiff', description: 'Nam tính, mái tạo độ phồng' },
       { id: 'side-part', name: 'Modern Side Part', description: 'Rẽ ngôi gọn gàng' },
       { id: 'bob', name: 'Bob', description: 'Style not selected for this catalog advice' },
-    ] : name === 'employees' ? Object.entries(employees).map(([id, value]) => ({ ...value, id })) : overrides.noShifts ? [] : shifts)
-      .filter(row => filters.every(([key, value]) => row[key] === value)).map((row, i) => doc(row.id || `shift-${i}`, row)) }),
+    ] : name === 'employees' ? Object.entries(employees).map(([id, value]) => ({ ...value, id })) : name === 'bookings' ? overrides.bookings || [] : overrides.noShifts ? [] : shifts)
+      .filter(row => filters.every(([key, value]) => row[key] === value)).slice(0, options.limit || Infinity)
+      .map((row, i) => doc(row.id || `shift-${i}`, options.fields ? Object.fromEntries(options.fields.filter(f => f in row).map(f => [f, row[f]])) : row)) }; },
   });
-  const db = { collection(name) { calls.collections.push(name); assert.ok(['services', 'work_shifts', 'employees', 'hairstyles'].includes(name)); return query(name); },
+  const db = { collection(name) { calls.collections.push(name); assert.ok(['services', 'work_shifts', 'employees', 'hairstyles', 'bookings'].includes(name)); return query(name); },
     doc: path => { assert.ok(path.startsWith('employees/')); return path.split('/')[1]; },
     getAll: async (...ids) => ids.map(id => doc(id, employees[id])) };
   const options = {
@@ -44,6 +48,217 @@ function fixture(overrides = {}) {
   return { handler: createSalonAdvisor(options), options, calls };
 }
 const request = (data = {}) => ({ auth: { uid: 'customer' }, data: { message: 'Hôm nay tôi uốn tóc thì có thợ nào hợp lý?', ...data } });
+
+const historicalBooking = (extra = {}) => ({
+  id: 'PRIVATE_BOOKING_ID', barberId: 'busy', salonId: 'salon_01', status: 'completed',
+  appointmentAt: { toMillis: () => now - 3600000 }, services: [{ id: 'perm', name: 'Uốn tóc' }],
+  userName: 'PRIVATE_CUSTOMER', userPhone: 'PRIVATE_PHONE', payment: { receipt: 'PRIVATE_RECEIPT' }, ...extra,
+});
+
+test('ranking screenshot: most completed services -> all -> all services keeps analytics, not booking', async () => {
+  const { handler, calls } = fixture({ includeCut: true, employees: { busy: { name: 'Võ Thành' } }, bookings: [
+    historicalBooking({ services: [{ id: 'perm' }, { id: 'cut' }, { id: 'cut' }] }),
+    historicalBooking({ barberId: 'expert', services: [{ id: 'cut' }] }),
+    historicalBooking({ barberId: 'expert', services: [{ id: 'cut' }] }),
+    historicalBooking({ barberId: 'perm', salonId: 'salon_02', services: [{ id: 'perm' }, { id: 'cut' }] }),
+    historicalBooking({ status: 'cancelled' }), historicalBooking({ status: 'in_service' }),
+    historicalBooking({ demoFixture: true }), historicalBooking({ barberId: 'inactive' }),
+  ] });
+  let reply = await handler(request({ message: 'nhân viên nào hoàn thành nhiều dịch vụ nhất', context: { salonId: 'salon_01' } }));
+  assert.equal(reply.context.topic, 'ranking');
+  assert.match(reply.message, /đồng hạng cao nhất: 2 lượt dịch vụ/);
+  assert.ok(reply.employeeHistory.every(s => s.completedServiceCount === 2));
+  assert.ok(!reply.employeeHistory.some(s => s.employeeId === 'perm'));
+  for (const message of ['tất cả', 'tất cả dịch vụ']) {
+    reply = await handler(request({ message, context: reply.context }));
+    assert.equal(reply.context.topic, 'ranking');
+    assert.deepEqual(reply.context.serviceIds, []);
+    assert.match(reply.message, /tất cả dịch vụ/);
+  }
+  assert.equal(calls.prompts.length, 0);
+  assert.equal(calls.availability.length, 0);
+  assert.ok(!JSON.stringify(reply).includes('PRIVATE_'));
+  for (const q of calls.queries.filter(q => q.name === 'bookings')) {
+    assert.equal(q.limit, 501); assert.ok(q.fields && q.filters.some(f => f[0] === 'barberId'));
+  }
+  const all = await handler(request({ message: 'Cả ba chi nhánh', context: reply.context }));
+  assert.equal(all.context.salonId, null);
+  assert.ok(all.employeeHistory.some(s => s.employeeId === 'perm'));
+});
+
+test('ranking preserves history period and service followups; appointments and services are distinct', async () => {
+  const { handler } = fixture({ includeCut: true, bookings: [
+    historicalBooking({ services: [{ id: 'perm' }, { id: 'cut' }] }),
+    historicalBooking({ barberId: 'expert', services: [{ id: 'cut' }] }),
+    historicalBooking({ barberId: 'expert', services: [{ id: 'cut' }], appointmentAt: { toMillis: () => now - 86400000 } }),
+  ] });
+  const daily = await handler(request({ message: 'Nhân viên nào hoàn thành nhiều dịch vụ nhất hôm nay?' }));
+  assert.equal(daily.employeeHistory[0].employeeId, 'busy');
+  const cut = await handler(request({ message: 'Cắt tóc thì sao?', context: daily.context }));
+  assert.equal(cut.context.topic, 'ranking'); assert.deepEqual(cut.context.serviceIds, ['cut']);
+  assert.ok(cut.employeeHistory.every(s => s.completedServiceCount === 1));
+  assert.match(cut.message, /hôm nay/);
+  const all = await handler(request({ message: 'tất cả dịch vụ', context: cut.context }));
+  assert.equal(all.employeeHistory[0].completedServiceCount, 2);
+  const appointments = await handler(request({ message: 'Nhân viên nào hoàn thành nhiều lịch hẹn nhất?' }));
+  assert.equal(appointments.employeeHistory[0].employeeId, 'expert');
+  assert.equal(appointments.employeeHistory[0].completedAppointments, 2);
+  assert.match(appointments.message, /2 lịch hẹn hoàn thành/);
+});
+
+test('ranking recovers the old broken conversation and never invents a winner for empty or partial data', async () => {
+  const { handler } = fixture();
+  const recovered = await handler(request({ message: 'tất cả dịch vụ', context: { topic: 'expertise' },
+    conversation: [{ role: 'user', content: 'Nhân viên nào hoàn thành nhiều dịch vụ nhất?' },
+      { role: 'assistant', content: 'Bạn muốn dịch vụ gì?' }] }));
+  assert.equal(recovered.context.topic, 'ranking');
+  assert.match(recovered.message, /Chưa có lượt hoàn thành/);
+  const partial = fixture({ bookings: Array.from({ length: 501 }, () => historicalBooking()) });
+  const reply = await partial.handler(request({ message: 'Ai đã làm nhiều dịch vụ nhất?' }));
+  assert.match(reply.message, /chưa đầy đủ để kết luận ai đứng đầu/);
+  assert.ok(!/có số lượt cao nhất/.test(reply.message));
+  const unknown = fixture({ bookings: [historicalBooking({ services: [] })] });
+  const old = await unknown.handler(request({ message: 'Nhân viên nào hoàn thành nhiều dịch vụ nhất?' }));
+  assert.match(old.message, /chưa phân loại/);
+  assert.ok(!/có số lượt cao nhất/.test(old.message));
+  const mixed = fixture({ bookings: [historicalBooking({ services: [{ id: 'perm' }, { id: 'retired-service' }] })] });
+  const mixedReply = await mixed.handler(request({ message: 'Nhân viên nào hoàn thành nhiều dịch vụ nhất?' }));
+  assert.match(mixedReply.message, /chưa đầy đủ để kết luận ai đứng đầu/);
+});
+
+test('real screenshot regression: expertise -> named service history answers completed services, never repeats years of experience', async () => {
+  const { handler, calls } = fixture({ includeCut: true, intent: { ...intent, topic: 'expertise' },
+    employees: { busy: { name: 'Võ Thành', experienceYears: 6 } },
+    bookings: [historicalBooking(), historicalBooking({ services: [{ id: 'perm' }, { id: 'perm' }, { id: 'cut', name: 'Cắt tóc nam' }] }),
+      historicalBooking({ status: 'cancelled' }), historicalBooking({ status: 'in_service' }), historicalBooking({ demoFixture: true }),
+      historicalBooking({ appointmentAt: { toMillis: () => now + 3600000 } }), historicalBooking({ salonId: 'INVALID_BRANCH' })],
+  });
+  const expertise = await handler(request({ message: 'Nhân viên nào uốn tóc đẹp?' }));
+  assert.equal(expertise.context.employeeName, 'Võ Thành');
+  const promptsBefore = calls.prompts.length;
+  const history = await handler(request({ message: 'võ thành đã làm 1 dịch vụ nào chưa', context: expertise.context }));
+  assert.equal(history.context.topic, 'history');
+  assert.equal(history.recommendationKind, 'history');
+  assert.equal(history.employeeHistory[0].completedAppointments, 2);
+  assert.deepEqual(history.employeeHistory[0].services.map(s => [s.name, s.count]), [['Uốn tóc', 2], ['Cắt tóc nam', 1]]);
+  assert.ok(!/6 năm/.test(history.message));
+  assert.equal(calls.prompts.length, promptsBefore, 'history uses verified data even if AI quota is exhausted');
+  assert.ok(!JSON.stringify(history).includes('PRIVATE_'));
+  assert.ok(!JSON.stringify(calls.prompts).includes('PRIVATE_'));
+  const query = calls.queries.find(q => q.name === 'bookings');
+  assert.deepEqual(query.filters, [['barberId', 'busy']]);
+  assert.equal(query.limit, 501);
+  assert.ok(!query.fields.includes('userPhone') && !query.fields.includes('userName') && !query.fields.includes('payment'));
+});
+
+test('a named employee profile answers experience, skills and verified ratings without claiming service history', async () => {
+  const { handler, calls } = fixture({ employees: { busy: { name: 'Võ Thành', experienceYears: 6 } } });
+  const result = await handler(request({ message: 'Võ Thành có bao nhiêu năm kinh nghiệm và đánh giá thế nào?' }));
+  assert.equal(result.context.topic, 'profile');
+  assert.equal(result.context.employeeName, 'Võ Thành');
+  assert.match(result.message, /6 năm kinh nghiệm theo hồ sơ/);
+  assert.match(result.message, /4.5\/5/);
+  assert.match(result.message, /2 lượt đánh giá/);
+  assert.equal(calls.prompts.length, 0);
+  assert.ok(!calls.collections.includes('bookings'));
+  const history = await handler(request({ message: 'Anh ấy đã làm dịch vụ nào chưa?', context: result.context }));
+  assert.equal(history.context.topic, 'history');
+  assert.equal(history.employeeHistory[0].employeeId, 'busy');
+});
+
+test('history follows the chosen person and period; implicit booking date does not restrict career history', async () => {
+  const { handler } = fixture({ employees: { busy: { name: 'Võ Thành' } }, bookings: [
+    historicalBooking(), historicalBooking({ appointmentAt: { toMillis: () => now - 86400000 } }),
+  ] });
+  const all = await handler(request({ message: 'Võ Thành đã phục vụ bao nhiêu khách?', context: { ...intent, dateKey: '2026-11-20' } }));
+  assert.equal(all.employeeHistory[0].completedAppointments, 2);
+  const today = await handler(request({ message: 'Trong hôm nay', context: all.context }));
+  assert.equal(today.context.employeeName, 'Võ Thành');
+  assert.equal(today.employeeHistory[0].completedAppointments, 1);
+  const yesterday = await handler(request({ message: 'Anh ấy đã làm dịch vụ nào hôm qua?', context: today.context }));
+  assert.equal(yesterday.employeeHistory[0].completedAppointments, 1);
+  assert.match(yesterday.employeeHistory[0].scope, /12\/11\/2026/);
+});
+
+test('specific service history counts matching completed appointments only', async () => {
+  const { handler } = fixture({ includeCut: true, employees: { busy: { name: 'Võ Thành' } }, bookings: [
+    historicalBooking(), historicalBooking({ services: [{ id: 'cut', name: 'Cắt tóc nam' }] }),
+  ] });
+  const result = await handler(request({ message: 'Võ Thành đã uốn tóc bao nhiêu lần?' }));
+  assert.equal(result.employeeHistory[0].completedAppointments, 1);
+  assert.deepEqual(result.employeeHistory[0].services.map(s => s.serviceId), ['perm']);
+  const followup = await handler(request({ message: 'Cắt tóc thì sao?', context: result.context }));
+  assert.equal(followup.context.topic, 'history');
+  assert.equal(followup.employeeHistory[0].completedAppointments, 1);
+  assert.deepEqual(followup.employeeHistory[0].services.map(s => s.serviceId), ['cut']);
+});
+
+test('no history means no records, not no experience; unknown names never resolve to a different employee', async () => {
+  const { handler, calls } = fixture({ employees: { busy: { name: 'Võ Thành' } } });
+  const result = await handler(request({ message: 'Võ Thành đã làm dịch vụ nào chưa?' }));
+  assert.equal(result.employeeHistory[0].completedAppointments, 0);
+  assert.match(result.message, /không có nghĩa/);
+  const before = calls.queries.filter(q => q.name === 'bookings').length;
+  const unknown = await handler(request({ message: 'Nguyễn Thành đã làm dịch vụ nào chưa?', context: result.context }));
+  assert.equal(unknown.employeeHistory, undefined);
+  assert.match(unknown.message, /tên cụ thể/);
+  assert.equal(calls.queries.filter(q => q.name === 'bookings').length, before);
+  const anotherUnknown = await handler(request({ message: 'Còn Nguyễn Thành thì sao?', context: result.context }));
+  assert.equal(anotherUnknown.employeeHistory, undefined);
+  assert.equal(calls.queries.filter(q => q.name === 'bookings').length, before);
+});
+
+test('an ambiguous employee reference asks a question instead of scanning all customer appointments', async () => {
+  const { handler, calls } = fixture({ intent: { ...intent, topic: 'expertise', allBranches: true } });
+  const first = await handler(request({ message: 'Tìm thợ chuyên uốn ở cả ba chi nhánh' }));
+  assert.equal(first.context.employeeOptions.length, 2);
+  const reply = await handler(request({ message: 'Anh ấy đã làm dịch vụ nào chưa?', context: first.context }));
+  assert.equal(reply.context.topic, 'clarify');
+  assert.ok(!calls.collections.includes('bookings'));
+});
+
+test('bounded history is explicitly partial and cannot claim all-time totals', async () => {
+  const { handler } = fixture({ employees: { busy: { name: 'Võ Thành' } },
+    bookings: Array.from({ length: 505 }, (_, i) => historicalBooking({ id: `private-${i}` })),
+  });
+  const result = await handler(request({ message: 'Võ Thành đã làm dịch vụ nào chưa?' }));
+  assert.equal(result.employeeHistory[0].partial, true);
+  assert.equal(result.employeeHistory[0].completedAppointments, 500);
+  assert.match(result.message, /ít nhất 500/);
+  assert.match(result.message, /chưa bao quát toàn bộ/);
+});
+
+test('ordinal choice is checked against real profiles, not client-provided fake identity data', async () => {
+  const { handler } = fixture({ intent: { ...intent, topic: 'expertise', allBranches: true } });
+  const first = await handler(request({ message: 'Tìm thợ chuyên uốn ở cả ba chi nhánh' }));
+  const selected = await handler(request({ message: 'Người đầu tiên đã làm dịch vụ nào chưa?', context: first.context }));
+  assert.equal(selected.employeeHistory[0].employeeId, first.context.employeeOptions[0].employeeId);
+  const forged = await handler(request({ message: 'Anh ấy đã làm dịch vụ nào chưa?', context: {
+    employeeId: 'admins', employeeName: 'PRIVATE_ATTACK', employeeOptions: [{ employeeId: 'busy', name: 'PRIVATE_ATTACK' }],
+  } }));
+  assert.equal(forged.employeeHistory, undefined);
+});
+
+test('unsupported historical periods ask for scope rather than silently reporting all-time totals', async () => {
+  const { handler, calls } = fixture({ employees: { busy: { name: 'Võ Thành' } } });
+  const result = await handler(request({ message: 'Võ Thành đã làm dịch vụ nào tháng trước?' }));
+  assert.equal(result.employeeHistory, undefined);
+  assert.match(result.message, /hôm qua/);
+  assert.ok(!calls.collections.includes('bookings'));
+});
+
+test('historical date and inclusive range use Vietnam appointment dates, not future booking restrictions', async () => {
+  const { handler } = fixture({ employees: { busy: { name: 'Võ Thành' } }, bookings: [historicalBooking(),
+    historicalBooking({ appointmentAt: { toMillis: () => Date.parse('2026-11-11T17:00:00Z') } }),
+    historicalBooking({ appointmentAt: { toMillis: () => Date.parse('2026-11-11T16:59:59Z') } })] });
+  const day = await handler(request({ message: 'Võ Thành đã làm dịch vụ nào ngày 12/11/2026?' }));
+  assert.equal(day.employeeHistory[0].completedAppointments, 1);
+  const range = await handler(request({ message: 'Từ ngày 12/11/2026 đến ngày 13/11/2026', context: day.context }));
+  assert.equal(range.employeeHistory[0].completedAppointments, 2);
+  assert.match(range.employeeHistory[0].scope, /12\/11\/2026 đến 13\/11\/2026/);
+  const invalid = await handler(request({ message: 'Võ Thành đã làm dịch vụ nào ngày 31/02/2026?' }));
+  assert.equal(invalid.employeeHistory, undefined);
+});
 
 test('round-face male style advice followed by yes finds haircut staff, never invents dye/perm services', async () => {
   const { handler, calls } = fixture({ includeCut: true });
@@ -140,6 +355,7 @@ test('conversational AI wording is used, but invented numbers/confirmation fall 
   assert.equal(safeAnswer('Mình đã đặt lịch cho bạn với giá 999.000đ rồi nhé.', result), false);
   assert.equal(safeAnswer('Dịch vụ này chỉ có 19.000đ nên bạn có thể yên tâm nhé.', result), false);
   assert.equal(safeAnswer('Nhân viên đang rảnh và còn trống để bạn đến ngay nhé.', { ...result, recommendationKind: 'expertise' }), false);
+  assert.equal(safeAnswer('Bạn có thể xem thẻ chi tiết và chọn giờ thuận tiện trong ngày mai.', { ...result, availabilityStatus: 'no_match' }), false);
   assert.equal(safeAnswer('Bạn có thể đặt lúc 23:45 để làm tóc với thợ này nhé.', result), false);
   assert.equal(safeAnswer('Thợ có giờ trống từ 07:00 đến 15:00 cho bạn.', { ...result,
     recommendations: [{ ...result.recommendations[0], times: ['09:00'], periods: [{ start: '07:00', end: '15:00' }] }],

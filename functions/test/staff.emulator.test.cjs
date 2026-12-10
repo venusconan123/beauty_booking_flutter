@@ -14,7 +14,7 @@ for (const [name, expected] of Object.entries({
 assert.equal(process.env.GCLOUD_PROJECT, projectId, 'Only a demo project may be tested.');
 
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
-const { doc, getDoc, getDocs, collection, query, where, setDoc, updateDoc, deleteDoc } = require('firebase/firestore');
+const { doc, getDoc, getDocs, collection, query, where, setDoc, updateDoc, deleteDoc, Timestamp, serverTimestamp } = require('firebase/firestore');
 const { initializeApp, deleteApp } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 const { getAuth } = require('firebase-admin/auth');
@@ -27,6 +27,26 @@ let env;
 const ctx = (uid, emailVerified = true) => env.authenticatedContext(uid, { email_verified: emailVerified }).firestore();
 const request = (uid, data) => ({ auth: uid ? { uid } : null, data });
 const rejectsCode = (promise, code) => assert.rejects(promise, (error) => error.code === code);
+
+test('Rules: notification read cursors are owner-only, timestamp-only and cannot change notices or roles', async () => {
+  const own = doc(ctx('customer'), 'users/customer/read_state/notifications');
+  await assertSucceeds(setDoc(own, { announcementsThrough: serverTimestamp() }));
+  await assertSucceeds(updateDoc(own, { personalThrough: serverTimestamp() }));
+  await assertSucceeds(getDoc(own));
+  await assertFails(getDoc(doc(ctx('target'), own.path)));
+  await assertFails(getDoc(doc(env.unauthenticatedContext().firestore(), own.path)));
+  await assertFails(setDoc(doc(ctx('target'), own.path), { personalThrough: serverTimestamp() }));
+  await assertFails(setDoc(doc(ctx('customer'), 'users/target/read_state/notifications'), { personalThrough: serverTimestamp() }));
+  await assertFails(updateDoc(own, { role: 'admin' }));
+  await assertFails(updateDoc(own, { personalThrough: 'not-a-timestamp' }));
+  await assertFails(updateDoc(own, { personalThrough: Timestamp.fromMillis(Date.now() + 86400000) }));
+  await assertFails(setDoc(own, {}));
+  await assertFails(deleteDoc(own));
+  await assertFails(setDoc(doc(ctx('customer'), 'users/customer/read_state/arbitrary'), { personalThrough: serverTimestamp() }));
+  await assertFails(setDoc(doc(ctx('customer'), 'users/customer/notifications/forged'), { title: 'Forged' }));
+  await assertFails(setDoc(doc(ctx('customer'), 'announcements/forged'), { title: 'Forged' }));
+  await assertFails(setDoc(doc(ctx('customer'), 'admins/customer'), { role: 'admin' }));
+});
 
 test('staff link write control rejects even an admin while preserving the existing account', async () => {
   const control = db.doc('app_settings/scheduling_v2');

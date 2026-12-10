@@ -9,6 +9,7 @@ class SalonAssistantReply {
     required this.checkedAt,
     this.suggestedQuestions = const [],
     this.recommendationKind = 'availability',
+    this.employeeHistory = const [],
   });
   final String message;
   final Map<String, dynamic> context;
@@ -17,6 +18,7 @@ class SalonAssistantReply {
   final DateTime checkedAt;
   final List<String> suggestedQuestions;
   final String recommendationKind;
+  final List<Map<String, dynamic>> employeeHistory;
 
   factory SalonAssistantReply.fromMap(Map<String, dynamic> data) {
     if (data['message'] is! String ||
@@ -33,6 +35,10 @@ class SalonAssistantReply {
       }).toList(),
       recommendations: (data['recommendations'] as List? ?? [])
           .map((item) => Map<String, dynamic>.from(item as Map))
+          .toList(),
+      employeeHistory: (data['employeeHistory'] as List? ?? [])
+          .whereType<Map>()
+          .map((item) => Map<String, dynamic>.from(item))
           .toList(),
       checkedAt: DateTime.parse(data['checkedAt'] as String),
       recommendationKind:
