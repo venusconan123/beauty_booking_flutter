@@ -862,54 +862,98 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
       ),
       bottomNavigationBar: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: OutlinedButton.icon(
-                  onPressed: _isSaving
-                      ? null
-                      : () => _saveBooking(payNow: false),
-                  icon: const Icon(Icons.payments_outlined),
-                  label: const Text(
-                    'Đặt lịch – Thanh toán sau',
-                    style: TextStyle(fontSize: 16),
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final compact = constraints.maxWidth < 380;
+              final buttonHeight = compact ? 60.0 : 52.0;
+              final labelStyle = TextStyle(
+                fontSize: compact ? 14 : 16,
+                fontWeight: FontWeight.w600,
+                height: 1.15,
+              );
+
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: double.infinity,
+                    height: buttonHeight,
+                    child: OutlinedButton(
+                      onPressed: _isSaving
+                          ? null
+                          : () => _saveBooking(payNow: false),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Icon(Icons.payments_outlined),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              'Đặt lịch – Thanh toán sau',
+                              maxLines: compact ? 2 : 1,
+                              textAlign: TextAlign.center,
+                              overflow: TextOverflow.ellipsis,
+                              style: labelStyle,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: FilledButton.icon(
-                  onPressed: _isSaving
-                      ? null
-                      : () => _saveBooking(payNow: true),
-                  icon: _isSaving
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.account_balance_wallet),
-                  label: Text(
-                    _isSaving
-                        ? 'Đang lưu lịch hẹn...'
-                        : 'Đặt lịch – Thanh toán ngay bằng VNPAY',
-                    style: const TextStyle(fontSize: 16),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    height: buttonHeight,
+                    child: FilledButton(
+                      onPressed: _isSaving
+                          ? null
+                          : () => _saveBooking(payNow: true),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          if (_isSaving)
+                            const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          else
+                            const Icon(Icons.account_balance_wallet),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              _isSaving
+                                  ? 'Đang lưu lịch hẹn...'
+                                  : 'Đặt lịch – Thanh toán ngay bằng VNPAY',
+                              maxLines: compact ? 2 : 1,
+                              textAlign: TextAlign.center,
+                              overflow: TextOverflow.ellipsis,
+                              style: labelStyle,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'VNPAY Sandbox là môi trường thử nghiệm, không trừ tiền thật.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.grey.shade700, fontSize: 12),
-              ),
-            ],
+                  const SizedBox(height: 6),
+                  Text(
+                    'VNPAY Sandbox là môi trường thử nghiệm, không trừ tiền thật.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Colors.grey.shade700,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
