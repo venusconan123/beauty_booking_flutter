@@ -412,21 +412,21 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Đã cập nhật dịch vụ và tổng tiền.'),
+          content: Text('Cập nhật dịch vụ thành công. Tổng tiền và thời lượng đã được tính lại.'),
           backgroundColor: Colors.green,
         ),
       );
     } on SchedulingRejectedException catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message), backgroundColor: Colors.orange),
+        SnackBar(content: Text('Cập nhật dịch vụ thất bại: ${error.message}'), backgroundColor: Colors.red),
       );
     } on SchedulingTimeoutException catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(error.toString()),
-          backgroundColor: Colors.orange,
+          content: Text('Cập nhật dịch vụ thất bại: $error'),
+          backgroundColor: Colors.red,
         ),
       );
     } on BookingConflictException catch (error) {
@@ -445,8 +445,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
         SnackBar(
           content: Text(
             error.code == 'permission-denied'
-                ? 'Bạn không có quyền sửa dịch vụ của lịch này.'
-                : 'Không thể cập nhật dịch vụ: ${error.message}',
+                ? 'Cập nhật dịch vụ thất bại: bạn không có quyền sửa lịch này.'
+                : 'Cập nhật dịch vụ thất bại: ${error.message}',
           ),
           backgroundColor: Colors.red,
         ),
