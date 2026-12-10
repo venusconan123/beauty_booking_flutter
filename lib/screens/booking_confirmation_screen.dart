@@ -334,7 +334,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
     } on StateError catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message), backgroundColor: Colors.orange),
+        SnackBar(content: Text('Đặt lịch thất bại: ${error.message}'), backgroundColor: Colors.red),
       );
     } on FirebaseException catch (error) {
       if (!mounted) return;
@@ -482,7 +482,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
       } else {
         await _showSuccessDialog(
           message:
-              'Lịch hẹn đã được xác nhận tự động. '
+              'Đặt lịch thành công! Lịch hẹn đã được xác nhận tự động. '
               'Bạn sẽ thanh toán tại salon sau khi sử dụng dịch vụ.',
         );
       }
@@ -498,7 +498,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Text('Không thể lưu lịch hẹn'),
+          title: const Text('Đặt lịch thất bại'),
           content: Text(error.message),
           actions: [
             TextButton(
@@ -550,7 +550,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message), backgroundColor: Colors.red),
+        SnackBar(content: Text('Đặt lịch thất bại: $message'), backgroundColor: Colors.red),
       );
     } catch (error) {
       if (!mounted) {
@@ -559,7 +559,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Đã xảy ra lỗi: $error'),
+          content: Text('Đặt lịch thất bại: $error'),
           backgroundColor: Colors.red,
         ),
       );
