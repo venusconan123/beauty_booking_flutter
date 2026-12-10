@@ -166,6 +166,9 @@ test('staff lifecycle: assigned verified employee completes and confirms payment
   const e = await employee(); await shift(e);
   const uid = await staffFixture(e);
   const { bookingId } = await handlers.createBooking(customer(booking(e)));
+  const bookingNotice = await db.doc(`users/s2-customer/notifications/booking_created_${bookingId}`).get();
+  assert.equal(bookingNotice.data().title, 'Đặt lịch thành công');
+  assert.match(bookingNotice.data().message, /thanh toán tại salon/);
   const current = createSchedulingHandlers(db, auth, { clock: () => dayStart(d1) + 540 * 60000 });
   const change = (actor, status, requestId) => current.changeBookingStatus(request(actor, { bookingId, status, requestId }));
   await denied(change('s2-customer', 'in_service'), 'permission-denied');
@@ -198,6 +201,10 @@ test('staff lifecycle: assigned verified employee completes and confirms payment
   assert.equal(completed.payment.status, 'paid');
   assert.equal(completed.payment.amount, before.totalPrice);
   assert.equal(completed.payment.receipt.recordedBy, uid);
+  const completedNotice = await db.doc(`users/s2-customer/notifications/schedule_staff-finish-${e}`).get();
+  assert.equal(completedNotice.data().title, 'Hoàn thành dịch vụ thành công');
+  assert.match(completedNotice.data().message, /đã hoàn thành thành công/);
+  assert.doesNotMatch(completedNotice.data().message, /completed/);
   for (const slotId of completed.slotIds) assert.equal((await db.doc(`booking_slots/${slotId}`).get()).data().state, 'released');
   const audits = await db.collection('audit_events').where('actorUid', '==', uid).get();
   assert.equal(audits.size, 3);
@@ -594,6 +601,28 @@ test('service edit rechecks shift and other bookings; cancellation releases but 
   assert.ok(slots.size > 0); assert.ok(slots.docs.every((s) => s.data().state === 'released'));
   await handlers.createBooking(customer(booking(e)));
   assert.equal((await db.doc(`bookings/${first.bookingId}`).get()).data().status, 'cancelled');
+});
+
+test('pay-later booking and service edits create one localized customer notification each', async () => {
+  const e = await employee(); await shift(e, d1, { endMinute: 1020 });
+  const created = await handlers.createBooking(customer(booking(e)));
+  const createdNotice = await db.doc(`users/s2-customer/notifications/booking_created_${created.bookingId}`).get();
+  assert.equal(createdNotice.data().type, 'booking_created');
+  assert.equal(createdNotice.data().title, 'Đặt lịch thành công');
+
+  const requestId = `service-notification-${++n}`;
+  const update = customer({
+    bookingId: created.bookingId,
+    serviceIds: ['s2-cut', 's2-wash'],
+    requestId,
+  });
+  await handlers.updateBookingServices(update);
+  await handlers.updateBookingServices(update);
+  const updatedNotice = await db.doc(`users/s2-customer/notifications/booking_services_${requestId}`).get();
+  assert.equal(updatedNotice.data().type, 'booking_services_updated');
+  assert.equal(updatedNotice.data().title, 'Cập nhật dịch vụ thành công');
+  assert.match(updatedNotice.data().message, /đã được cập nhật thành công/);
+  assert.equal(updatedNotice.data().bookingId, created.bookingId);
 });
 
 test('shift cannot be shortened, moved or cancelled if it would strand a live booking', async () => {
