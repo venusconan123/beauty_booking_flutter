@@ -13,8 +13,7 @@ class ServiceSelectionScreen extends StatefulWidget {
   const ServiceSelectionScreen({super.key, required this.salon});
 
   @override
-  State<ServiceSelectionScreen> createState() =>
-      _ServiceSelectionScreenState();
+  State<ServiceSelectionScreen> createState() => _ServiceSelectionScreenState();
 }
 
 class _ServiceSelectionScreenState extends State<ServiceSelectionScreen> {
@@ -53,15 +52,13 @@ class _ServiceSelectionScreenState extends State<ServiceSelectionScreen> {
       .where((service) => _selectedServiceIds.contains(service.id))
       .toList();
 
-  int get _totalPrice => _selectedServices.fold(
-        0,
-        (total, service) => total + service.price,
-      );
+  int get _totalPrice =>
+      _selectedServices.fold(0, (total, service) => total + service.price);
 
   int get _totalDuration => _selectedServices.fold(
-        0,
-        (total, service) => total + service.durationMinutes,
-      );
+    0,
+    (total, service) => total + service.durationMinutes,
+  );
 
   void _toggleService(String serviceId) {
     setState(() {
@@ -321,11 +318,7 @@ class _ServiceSelectionScreenState extends State<ServiceSelectionScreen> {
                   color: selected ? const Color(0x2FF0C36A) : _field,
                   borderRadius: BorderRadius.circular(18),
                 ),
-                child: Icon(
-                  _serviceIcon(service.id),
-                  color: _gold,
-                  size: 30,
-                ),
+                child: Icon(_serviceIcon(service.id), color: _gold, size: 30),
               ),
               const SizedBox(width: 14),
               Expanded(
@@ -457,11 +450,7 @@ class _ServiceSelectionScreenState extends State<ServiceSelectionScreen> {
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      summary,
-                      const SizedBox(height: 9),
-                      button,
-                    ],
+                    children: [summary, const SizedBox(height: 9), button],
                   );
                 }
                 return Row(

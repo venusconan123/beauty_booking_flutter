@@ -334,7 +334,10 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
     } on StateError catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Không thể áp dụng mã khuyến mãi: ${error.message}'), backgroundColor: Colors.red),
+        SnackBar(
+          content: Text('Không thể áp dụng mã khuyến mãi: ${error.message}'),
+          backgroundColor: Colors.red,
+        ),
       );
     } on FirebaseException catch (error) {
       if (!mounted) return;
@@ -514,7 +517,10 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Đặt lịch thất bại: ${error.message}'), backgroundColor: Colors.red),
+        SnackBar(
+          content: Text('Đặt lịch thất bại: ${error.message}'),
+          backgroundColor: Colors.red,
+        ),
       );
     } on StateError catch (error) {
       if (!mounted) return;
@@ -550,7 +556,10 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Đặt lịch thất bại: $message'), backgroundColor: Colors.red),
+        SnackBar(
+          content: Text('Đặt lịch thất bại: $message'),
+          backgroundColor: Colors.red,
+        ),
       );
     } catch (error) {
       if (!mounted) {
@@ -946,10 +955,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
                   Text(
                     'VNPAY Sandbox là môi trường thử nghiệm, không trừ tiền thật.',
                     textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Colors.grey.shade700,
-                      fontSize: 12,
-                    ),
+                    style: TextStyle(color: Colors.grey.shade700, fontSize: 12),
                   ),
                 ],
               );
