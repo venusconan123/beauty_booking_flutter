@@ -451,6 +451,15 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
         createdAt: stamp, updatedAt: stamp };
       booking.slotIds = slotRows(ref.id, booking).map((s) => s.id);
       tx.create(ref, booking); writeSlots(tx, ref.id, booking); applyVouchers(tx, values, ref.id, user.uid);
+      if (data.paymentChoice === 'pay_later') {
+        tx.create(db.doc(`users/${user.uid}/notifications/booking_created_${ref.id}`), {
+          type: 'booking_created',
+          title: 'Đặt lịch thành công',
+          message: `Lịch hẹn tại ${booking.salonName} đã được xác nhận thành công. Bạn sẽ thanh toán tại salon sau khi sử dụng dịch vụ.`,
+          bookingId: ref.id, salonId: booking.salonId, salonName: booking.salonName,
+          createdAt: stamp,
+        });
+      }
       guards(tx, cache); audit(tx, 'booking.create', user.uid, null, { bookingId: ref.id, barberId: booking.barberId, dateKey: date });
       return finishOperation(tx, op, { bookingId: ref.id });
     });
@@ -510,6 +519,13 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
         originalPrice: next.originalPrice, totalPrice: next.totalPrice, discountAmount: next.discountAmount, payment: next.payment,
         slotIds, updatedAt: FieldValue.serverTimestamp() });
       guards(tx, cache); audit(tx, 'booking.services', user.uid, old, next);
+      tx.create(db.doc(`users/${user.uid}/notifications/booking_services_${id(data.requestId)}`), {
+        type: 'booking_services_updated',
+        title: 'Cập nhật dịch vụ thành công',
+        message: `Dịch vụ trong lịch hẹn tại ${old.salonName ?? 'salon'} đã được cập nhật thành công. Tổng tiền và thời lượng đã được tính lại.`,
+        bookingId: ref.id, salonId: old.salonId, salonName: old.salonName ?? '',
+        createdAt: FieldValue.serverTimestamp(),
+      });
       return finishOperation(tx, op, { bookingId: ref.id });
     });
   }
@@ -595,10 +611,32 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
       if (['cancelled', 'completed'].includes(data.status)) for (const slot of slots.docs) tx.update(slot.ref, { state: 'released', releasedAt: FieldValue.serverTimestamp() });
       guards(tx, cache); audit(tx, 'booking.status', user.uid, { bookingId: ref.id, status: old.status }, { status: data.status,
         ...(data.status === 'in_service' ? { startedEarly: serviceNow < start, serviceStartedAt: Timestamp.fromMillis(serviceNow) } : {}) });
+      const statusNotification = {
+        pending: {
+          title: 'Đặt lịch đang chờ thanh toán',
+          message: `Lịch hẹn tại ${old.salonName ?? 'salon'} đang chờ thanh toán qua VNPAY.`,
+        },
+        confirmed: {
+          title: 'Đặt lịch thành công',
+          message: `Lịch hẹn tại ${old.salonName ?? 'salon'} đã được xác nhận thành công.`,
+        },
+        in_service: {
+          title: 'Bắt đầu phục vụ thành công',
+          message: `Nhân viên đã bắt đầu phục vụ lịch hẹn tại ${old.salonName ?? 'salon'}.`,
+        },
+        completed: {
+          title: 'Hoàn thành dịch vụ thành công',
+          message: `Lịch hẹn tại ${old.salonName ?? 'salon'} đã hoàn thành thành công.`,
+        },
+        cancelled: {
+          title: 'Hủy lịch hẹn thành công',
+          message: `Lịch hẹn tại ${old.salonName ?? 'salon'} đã được hủy thành công.`,
+        },
+      }[data.status];
       tx.create(db.doc(`users/${old.userId}/notifications/schedule_${id(data.requestId)}`), {
-        type: `booking_${data.status}`, title: 'Lịch hẹn đã được cập nhật',
-        message: `Trạng thái lịch hẹn tại ${old.salonName ?? ''}: ${data.status}.`, bookingId: ref.id,
-        salonId: old.salonId, createdAt: FieldValue.serverTimestamp(),
+        type: `booking_${data.status}`, ...statusNotification,
+        bookingId: ref.id, salonId: old.salonId, salonName: old.salonName ?? '',
+        createdAt: FieldValue.serverTimestamp(),
       });
       return finishOperation(tx, op, { bookingId: ref.id });
     });
