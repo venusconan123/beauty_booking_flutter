@@ -430,7 +430,7 @@ async function commitPayment(
     /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId) &&
     booking.appointmentAt instanceof Date && Number.isFinite(booking.appointmentAt.getTime());
   const terminal = ['cancelled', 'completed'].includes(booking.status);
-  const latePayLater = payment.status === 'paid' && booking.status === 'confirmed' &&
+  const latePayLater = payment.status === 'paid' && ['pending', 'confirmed'].includes(booking.status) &&
     booking.payment?.choice === 'pay_later' && hasSchedule &&
     now.getTime() >= booking.appointmentAt.getTime() + 15 * 60 * 1000;
   // A late valid bank receipt is financial evidence, never permission to revive

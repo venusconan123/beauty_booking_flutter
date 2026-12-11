@@ -46,6 +46,8 @@ test('late pay-later booking: cancels at 15 minutes and releases every reserved 
     serviceIds: ['s2-cut', 's2-wash'],
   })));
   const ref = db.doc('bookings/' + created.bookingId);
+  // Legacy pay-later rows may still be pending; the cleanup covers both states.
+  await ref.update({ status: 'pending' });
   const booked = (await ref.get()).data();
   assert.equal(booked.totalDurationMinutes, 50);
   assert.equal(booked.slotIds.length, 2);
@@ -102,6 +104,18 @@ test('late-arrival cleanup preserves prepaid and already-started bookings, and r
   const afterDeadline = await flow.expireLatePayLaterBookings();
   assert.equal(afterDeadline.cancelled, 1);
   assert.equal((await db.doc('bookings/' + late.bookingId).get()).data().status, 'cancelled');
+
+  // A prepaid customer can still begin service after the same 15-minute mark.
+  const paidEmployee = await employee(); await shift(paidEmployee, d1);
+  const paidStaff = await staffFixture(paidEmployee);
+  const paidLate = await flow.createBooking(customer(booking(paidEmployee, d1, 780, { paymentChoice: 'pay_now' })));
+  const paidRef = db.doc('bookings/' + paidLate.bookingId);
+  await paidRef.update({ status: 'confirmed', 'payment.status': 'paid' });
+  now = dayStart(d1) + 796 * 60000;
+  const paidCleanup = await flow.expireLatePayLaterBookings();
+  assert.equal(paidCleanup.cancelled, 0);
+  await flow.changeBookingStatus(request(paidStaff, { bookingId: paidLate.bookingId, status: 'in_service' }));
+  assert.equal((await paidRef.get()).data().status, 'in_service');
 });
 
 test('admin receipt: completed/unpaid only, exact amount, atomic receipt and no duplicated collection', async () => {

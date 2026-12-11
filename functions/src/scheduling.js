@@ -650,7 +650,7 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
   async function expireLatePayLaterBookings() {
     const cutoff = clock() - LATE_ARRIVAL_GRACE_MS;
     const candidates = await db.collection('bookings')
-      .where('status', '==', 'confirmed')
+      .where('status', 'in', ['pending', 'confirmed'])
       .where('payment.choice', '==', 'pay_later')
       .where('payment.status', 'in', ['unpaid', 'pending', 'failed'])
       .where('appointmentAt', '<=', Timestamp.fromMillis(cutoff))
@@ -664,14 +664,19 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
         if (!snapshot.exists) return false;
         const booking = snapshot.data();
         const start = milliseconds(booking.appointmentAt);
-        if (booking.status !== 'confirmed' || booking.payment?.choice !== 'pay_later' ||
-            booking.payment?.status === 'paid' || start === null ||
+        if (!['pending', 'confirmed'].includes(booking.status) || booking.payment?.choice !== 'pay_later' ||
+            !['unpaid', 'pending', 'failed'].includes(booking.payment?.status) || start === null ||
             start + LATE_ARRIVAL_GRACE_MS > clock()) return false;
 
-        const cache = new Map();
+        // Only the employee/day guard is needed here. Reading the entire shift and
+        // booking history for every expired reservation would make cleanup expensive.
+        // This guard is shared with createBooking and VNPAY callback transactions,
+        // so a simultaneous rebooking/payment still conflicts and retries safely.
+        let guard = null;
         if (typeof booking.barberId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId)) {
-          await loadDay(tx, booking.barberId, dateKey(start), cache);
+          guard = db.doc('employee_days/' + booking.barberId + '_' + dateKey(start));
         }
+        const guardSnapshot = guard ? await tx.get(guard) : null;
         const slots = await tx.get(db.collection('booking_slots').where('bookingId', '==', ref.id));
         const release = slots.docs.filter((slot) => slot.data().state !== 'released');
         const stamp = FieldValue.serverTimestamp();
@@ -688,7 +693,10 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
           releasedAt: stamp,
           releaseReason: 'late_arrival_timeout',
         });
-        if (cache.size) guards(tx, cache);
+        if (guard) tx.set(guard, {
+          version: (guardSnapshot.data()?.version ?? 0) + 1,
+          updatedAt: stamp,
+        }, { merge: true });
         audit(tx, 'booking.auto_cancel_late_arrival', 'system',
           { bookingId: ref.id, status: booking.status, paymentChoice: booking.payment?.choice,
             paymentStatus: booking.payment?.status, appointmentAt: booking.appointmentAt },
