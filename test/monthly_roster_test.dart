@@ -4,6 +4,49 @@ import 'package:men_hair_booking/models/monthly_roster.dart';
 import 'package:men_hair_booking/widgets/monthly_roster_grid.dart';
 
 void main() {
+  for (final width in [320.0, 360.0, 412.0]) {
+    testWidgets('shift picker fits a narrow dialog at $width px', (
+      tester,
+    ) async {
+      tester.view.physicalSize = Size(width, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      var code = 'HC';
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: StatefulBuilder(
+                builder: (context, update) => AlertDialog(
+                  insetPadding: const EdgeInsets.symmetric(horizontal: 16),
+                  title: const Text('Phân ca / xếp nghỉ'),
+                  content: SizedBox(
+                    width: 560,
+                    child: RosterShiftPicker(
+                      code: code,
+                      onChanged: (value) => update(() => code = value),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('HC • Hành chính'), findsOneWidget);
+      expect(find.text('09:00–17:00'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byType(DropdownButton<String>));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('OFF • Đã xếp nghỉ').last);
+      await tester.pumpAndSettle();
+      expect(code, 'OFF');
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
     'short preview scrolls controls while grid header and names stay visible',
     (tester) async {
