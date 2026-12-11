@@ -4,6 +4,7 @@ const FIREBASE_SCOPE = 'https://www.googleapis.com/auth/datastore https://www.go
 
 let cachedGoogleToken;
 const LATE_ARRIVAL_GRACE_MS = 15 * 60 * 1000;
+const VNPAY_HOLD_MS = 3 * 60 * 1000;
 
 export default {
   async fetch(request, env) {
@@ -38,15 +39,24 @@ export default {
     const scheduledAt = Number.isFinite(controller?.scheduledTime)
       ? new Date(controller.scheduledTime)
       : new Date();
-    const task = expireLatePayLaterBooking(env, scheduledAt)
-      .then((result) => {
+    const task = Promise.allSettled([
+      expirePendingVnpayBookings(env, scheduledAt).then((result) => {
+        console.info('Pending VNPAY expiry cleanup completed', result);
+        return result;
+      }),
+      expireLatePayLaterBooking(env, scheduledAt).then((result) => {
         console.info('Late pay-later booking cleanup completed', result);
         return result;
-      })
-      .catch((error) => {
-        console.error('Late pay-later booking cleanup failed', error?.stack || error);
-        throw error;
-      });
+      }),
+    ]).then((results) => {
+      for (const [index, result] of results.entries()) {
+        if (result.status === 'rejected') {
+          console.error(index === 0 ? 'Pending VNPAY expiry cleanup failed' :
+            'Late pay-later booking cleanup failed', result.reason?.stack || result.reason);
+        }
+      }
+      return results;
+    });
     ctx.waitUntil(task);
   },
 };
@@ -430,6 +440,171 @@ async function queryBookingSlots(env, bookingId) {
   return rows.filter((row) => row.document).map((row) => row.document);
 }
 
+
+
+function vnpayPaymentExpiryMs(booking) {
+  const explicit = booking.payment?.expiresAt instanceof Date
+    ? booking.payment.expiresAt.getTime()
+    : null;
+  if (explicit !== null) return explicit;
+  const created = booking.createdAt instanceof Date ? booking.createdAt.getTime() : null;
+  return created === null ? null : created + VNPAY_HOLD_MS;
+}
+
+export async function expirePendingVnpayBookings(env, now = new Date()) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT_JSON) throw new Error('Missing environment variable: FIREBASE_SERVICE_ACCOUNT_JSON');
+  const account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (account.project_id !== 'men-hair-booking') {
+    throw new Error('VNPAY expiry is restricted to the men-hair-booking Firebase project');
+  }
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new Error('Invalid scheduled time');
+  const token = await googleAccessToken(env);
+  const queryResponse = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' + encodeURIComponent(account.project_id) +
+      '/databases/(default)/documents:runQuery',
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'bookings' }],
+          where: { compositeFilter: {
+            op: 'AND',
+            filters: [
+              { fieldFilter: {
+                field: { fieldPath: 'status' }, op: 'EQUAL',
+                value: { stringValue: 'pending' },
+              } },
+              { fieldFilter: {
+                field: { fieldPath: 'payment.choice' }, op: 'EQUAL',
+                value: { stringValue: 'pay_now' },
+              } },
+            ],
+          } },
+          limit: 25,
+        },
+      }),
+    },
+  );
+  if (!queryResponse.ok) throw new Error('Firestore pending VNPAY query failed: ' + await queryResponse.text());
+  const rows = await queryResponse.json();
+  const candidates = rows.filter((row) => row.document).map((row) => row.document)
+    .map((document) => ({ document, booking: decodeFields(document.fields || {}) }))
+    .filter(({ booking }) => {
+      const expiry = vnpayPaymentExpiryMs(booking);
+      return booking.status === 'pending' && booking.payment?.choice === 'pay_now' &&
+        ['unpaid', 'pending'].includes(booking.payment?.status) &&
+        expiry !== null && expiry <= now.getTime();
+    })
+    .sort((a, b) => vnpayPaymentExpiryMs(a.booking) - vnpayPaymentExpiryMs(b.booking));
+  if (!candidates.length) return { scanned: rows.filter((row) => row.document).length, expired: 0, failed: 0 };
+
+  const { document, booking } = candidates[0];
+  const bookingId = String(document.name || '').split('/').at(-1);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(bookingId) || !document.updateTime) {
+    throw new Error('Invalid or unversioned pending VNPAY booking');
+  }
+  const orderId = typeof booking.payment?.orderId === 'string' &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(booking.payment.orderId) ? booking.payment.orderId : null;
+  const orderDocument = orderId ? await getDocument(env, `payment_orders/${orderId}`) : null;
+  const order = decodeFields(orderDocument?.fields || {});
+  if (order.status === 'paid' || booking.payment?.status === 'paid') {
+    return { scanned: candidates.length, expired: 0, skippedPaid: 1 };
+  }
+  const slots = await queryBookingSlots(env, bookingId);
+  const activeSlots = slots.filter((slot) => decodeFields(slot.fields || {}).state !== 'released');
+  const documentsRoot = document.name.slice(0, document.name.indexOf('/bookings/'));
+  const writes = [{
+    update: {
+      name: document.name,
+      fields: encodeFields({
+        status: 'cancelled',
+        cancellationReason: 'payment_timeout',
+        cancelledAt: now,
+        expiredAt: now,
+        updatedAt: now,
+        payment: { status: 'expired', expiredAt: now },
+      }),
+    },
+    updateMask: { fieldPaths: [
+      'status', 'cancellationReason', 'cancelledAt', 'expiredAt', 'updatedAt',
+      'payment.status', 'payment.expiredAt',
+    ] },
+    currentDocument: { updateTime: document.updateTime },
+  }];
+  for (const slot of activeSlots) {
+    if (!slot.updateTime) throw new Error('Pending VNPAY slot is missing Firestore updateTime');
+    writes.push({
+      update: { name: slot.name, fields: encodeFields({
+        state: 'released', releasedAt: now, releaseReason: 'payment_timeout',
+      }) },
+      updateMask: { fieldPaths: ['state', 'releasedAt', 'releaseReason'] },
+      currentDocument: { updateTime: slot.updateTime },
+    });
+  }
+  if (orderDocument && order.status === 'pending') {
+    writes.push({
+      update: { name: orderDocument.name, fields: encodeFields({
+        status: 'expired', expiredAt: now, updatedAt: now,
+      }) },
+      updateMask: { fieldPaths: ['status', 'expiredAt', 'updatedAt'] },
+      currentDocument: { updateTime: orderDocument.updateTime },
+    });
+  }
+  if (typeof booking.barberId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId) &&
+      booking.appointmentAt instanceof Date) {
+    const dateKey = new Date(booking.appointmentAt.getTime() + 7 * 3600000).toISOString().slice(0, 10);
+    const guardPath = `employee_days/${booking.barberId}_${dateKey}`;
+    const guardDocument = await getDocument(env, guardPath);
+    const guardName = `${documentsRoot}/${guardPath}`;
+    const version = Number(decodeFields(guardDocument?.fields || {}).version || 0) + 1;
+    writes.push({
+      update: { name: guardName, fields: encodeFields({ version, updatedAt: now }) },
+      ...(guardDocument ? {
+        updateMask: { fieldPaths: ['version', 'updatedAt'] },
+        currentDocument: { updateTime: guardDocument.updateTime },
+      } : { currentDocument: { exists: false } }),
+    });
+  }
+  writes.push({
+    update: { name: `${documentsRoot}/audit_events/payment_timeout_${bookingId}`,
+      fields: encodeFields({
+        action: 'booking.expire.payment_timeout',
+        actorUid: 'system:vnpay-expiry',
+        before: { bookingId, status: booking.status, paymentStatus: booking.payment?.status },
+        after: { bookingId, status: 'cancelled', paymentStatus: 'expired', cancellationReason: 'payment_timeout' },
+        releasedSlotCount: activeSlots.length,
+        createdAt: now,
+      }) },
+    currentDocument: { exists: false },
+  });
+  if (typeof booking.userId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(booking.userId)) {
+    writes.push({
+      update: { name: `${documentsRoot}/users/${booking.userId}/notifications/payment_expired_${bookingId}`,
+        fields: encodeFields({
+          type: 'booking_payment_expired',
+          title: 'Lịch hẹn đã hết hạn thanh toán',
+          message: `Lịch hẹn tại ${booking.salonName || 'salon'} đã bị hủy vì quá thời hạn thanh toán. Khung giờ đã được giải phóng.`,
+          bookingId,
+          salonId: booking.salonId || '',
+          salonName: booking.salonName || '',
+          createdAt: now,
+        }) },
+      currentDocument: { exists: false },
+    });
+  }
+  const commitResponse = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' + encodeURIComponent(account.project_id) +
+      '/databases/(default)/documents:commit',
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ writes }),
+    },
+  );
+  if (!commitResponse.ok) throw new Error('Firestore pending VNPAY expiry commit failed: ' + await commitResponse.text());
+  return { scanned: candidates.length, expired: 1, bookingId, releasedSlotCount: activeSlots.length };
+}
 
 export async function expireLatePayLaterBooking(env, now = new Date()) {
   if (!env.FIREBASE_SERVICE_ACCOUNT_JSON) throw new Error('Missing environment variable: FIREBASE_SERVICE_ACCOUNT_JSON');
