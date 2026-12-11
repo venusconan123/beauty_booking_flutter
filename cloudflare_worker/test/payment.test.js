@@ -133,17 +133,17 @@ test('Cloudflare free Cron cancels one overdue pay-later booking and atomically 
       status: 'confirmed',
       appointmentAt: new Date('2030-01-02T02:00:00.000Z'),
       payment: { choice: 'pay_later', status: 'unpaid' },
-    }),
+    }).mapValue.fields,
   };
   const slotDocuments = ['slot-1', 'slot-2', 'slot-3'].map((id, index) => ({
     name: root + '/booking_slots/' + id,
     updateTime: `2030-01-02T02:14:5${index}.000000Z`,
-    fields: firestoreFields({ bookingId, state: 'active' }),
+    fields: firestoreFields({ bookingId, state: 'active' }).mapValue.fields,
   }));
   const guardDocument = {
     name: root + '/employee_days/barber-1_2030-01-02',
     updateTime: '2030-01-02T02:14:00.000000Z',
-    fields: firestoreFields({ version: 7 }),
+    fields: firestoreFields({ version: 7 }).mapValue.fields,
   };
   const originalFetch = globalThis.fetch;
   let committed;
@@ -252,7 +252,7 @@ test('Cloudflare Cron rechecks booking state and never cancels a prepaid or alre
               status: 'in_service',
               appointmentAt: new Date('2030-01-02T02:00:00.000Z'),
               payment: { choice: 'pay_now', status: 'paid' },
-            }),
+            }).mapValue.fields,
           },
         }]);
       }
