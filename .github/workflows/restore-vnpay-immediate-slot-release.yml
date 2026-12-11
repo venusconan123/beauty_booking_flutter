@@ -1,0 +1,53 @@
+name: Restore original VNPAY expiry and immediate slot release
+
+on:
+  push:
+    branches:
+      - fix/restore-vnpay-immediate-slot-release
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            functions/package-lock.json
+            cloudflare_worker/package-lock.json
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+      - run: npm ci --prefix functions
+      - run: npm ci --prefix cloudflare_worker
+      - name: Worker bundle dry run
+        working-directory: cloudflare_worker
+        run: npx wrangler deploy --dry-run --keep-vars
+      - name: Emulator and Worker tests
+        run: >-
+          npx --yes firebase-tools@latest emulators:exec
+          --project demo-men-hair-booking --config firebase.test.json
+          --only auth,firestore,functions
+          "npm --prefix functions test && node --test cloudflare_worker/test/firestore-rest.test.js cloudflare_worker/test/payment.test.js cloudflare_worker/test/scheduling-security.test.js"
+
+  flutter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter test test/booking_history_layout_test.dart test/scheduling_service_test.dart
