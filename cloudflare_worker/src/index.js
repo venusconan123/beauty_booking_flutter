@@ -45,6 +45,35 @@ export function shouldCancelUnpaidVnpayBooking(booking, paymentStatus) {
     booking.payment?.choice === 'pay_now';
 }
 
+// A bank receipt may arrive after the slot was released. Preserve the
+// receipt for reconciliation, but never confirm an expired reservation.
+export function payNowDeadlinePassed(booking, order, now) {
+  if (booking.status !== 'pending' || booking.payment?.choice !== 'pay_now') return false;
+  const deadlines = [booking.payment?.expiresAt, order?.expiresAt]
+    .filter(value => value instanceof Date && Number.isFinite(value.getTime()))
+    .map(value => value.getTime());
+  if (!deadlines.length && booking.createdAt instanceof Date &&
+      Number.isFinite(booking.createdAt.getTime())) {
+    deadlines.push(booking.createdAt.getTime() + VNPAY_HOLD_MS);
+  }
+  return !deadlines.length || now.getTime() >= Math.min(...deadlines);
+}
+
+export function paymentDisposition(booking, order, paymentStatus, now, hasSchedule) {
+  const deadlinePassed = payNowDeadlinePassed(booking, order, now);
+  const cancelPendingPayNow = deadlinePassed ||
+    shouldCancelUnpaidVnpayBooking(booking, paymentStatus);
+  const terminal = ['cancelled', 'completed'].includes(booking.status);
+  const requiresReview = paymentStatus === 'paid' && (terminal || !hasSchedule || deadlinePassed);
+  const refundRequired = paymentStatus === 'paid' &&
+    (booking.status === 'cancelled' || deadlinePassed);
+  return {
+    deadlinePassed, cancelPendingPayNow, requiresReview, refundRequired,
+    bookingStatus: cancelPendingPayNow ? 'cancelled'
+      : hasSchedule ? bookingStatusAfterPayment(booking.status, paymentStatus) : booking.status,
+  };
+}
+
 export function canPayBooking(booking) {
   return booking.status === 'confirmed' ||
     (booking.status === 'pending' && booking.payment?.choice === 'pay_now');
@@ -178,6 +207,7 @@ async function handleIpn(url, env) {
 
 async function handleReturn(url, env) {
   let successful = false;
+  let needsReview = false;
   let message = 'Đang chờ hệ thống xác nhận giao dịch qua IPN. Hãy quay lại ứng dụng để xem trạng thái.';
   try {
     const parameters = Object.fromEntries(url.searchParams.entries());
@@ -190,9 +220,20 @@ async function handleReturn(url, env) {
     } else {
       const orderId = String(parameters.vnp_TxnRef || '');
       const orderDocument = await getDocument(env, `payment_orders/${orderId}`);
-      if (orderDocument && decodeFields(orderDocument.fields || {}).status === 'paid') {
-        successful = true;
-        message = 'Giao dịch đã được IPN xác nhận và lưu vào hệ thống.';
+      const order = orderDocument ? decodeFields(orderDocument.fields || {}) : null;
+      if (order?.status === 'paid') {
+        // Also recognize older receipts where the review flag was only stored
+        // on the booking, not on the order.
+        const bookingDocument = await getDocument(env, `bookings/${order.bookingId}`);
+        const booking = bookingDocument ? decodeFields(bookingDocument.fields || {}) : null;
+        needsReview = order.requiresReview === true || order.refundRequired === true ||
+          !booking || booking.status === 'cancelled' ||
+          (booking.payment?.orderId === orderId &&
+            (booking.payment.requiresReview === true || booking.payment.refundRequired === true));
+        successful = !needsReview;
+        message = needsReview
+          ? 'Đã ghi nhận giao dịch nhưng lịch không được xác nhận. Quản trị viên cần đối soát khoản thanh toán.'
+          : 'Giao dịch đã được IPN xác nhận và lưu vào hệ thống.';
       } else if (parameters.vnp_ResponseCode !== '00' || parameters.vnp_TransactionStatus !== '00') {
         const result = await processVnpayResult(url, env);
         message = result.bookingCancelled
@@ -205,7 +246,7 @@ async function handleReturn(url, env) {
     message = 'Không thể xác minh kết quả giao dịch.';
   }
 
-  return new Response(resultPage(successful, message), {
+  return new Response(resultPage(successful, message, needsReview), {
     headers: { 'Content-Type': 'text/html; charset=UTF-8' },
   });
 }
@@ -270,8 +311,10 @@ export async function processVnpayResult(url, env) {
     responseCode: String(parameters.vnp_ResponseCode || ''),
   };
   if (paid) payment.paidAt = now;
+  const deadline = booking.payment?.expiresAt || order.expiresAt;
+  if (deadline instanceof Date) payment.expiresAt = deadline;
 
-  await commitPayment(
+  const disposition = await commitPayment(
     env,
     bookingDocument,
     orderDocument,
@@ -285,7 +328,8 @@ export async function processVnpayResult(url, env) {
     code: '00',
     message: 'Confirm success',
     paid,
-    bookingCancelled: !paid && booking.status === 'pending' && booking.payment?.choice === 'pay_now',
+    bookingCancelled: disposition.bookingStatus === 'cancelled',
+    requiresReview: disposition.requiresReview,
   };
 }
 
@@ -459,17 +503,10 @@ async function commitPayment(
   const hasSchedule = typeof booking.barberId === 'string' &&
     /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId) &&
     booking.appointmentAt instanceof Date && Number.isFinite(booking.appointmentAt.getTime());
-  const terminal = ['cancelled', 'completed'].includes(booking.status);
-  // A late valid bank receipt is financial evidence, never permission to revive
-  // a closed booking or invent a missing legacy assignment.
-  if (payment.status === 'paid' && (terminal || !hasSchedule)) {
-    payment.requiresReview = true;
-    if (booking.status === 'cancelled') payment.refundRequired = true;
-  }
-  const cancelPendingPayNow = shouldCancelUnpaidVnpayBooking(booking, payment.status);
-  const bookingStatus = cancelPendingPayNow
-    ? 'cancelled'
-    : hasSchedule ? bookingStatusAfterPayment(booking.status, payment.status) : booking.status;
+  const disposition = paymentDisposition(booking, order, payment.status, now, hasSchedule);
+  const { deadlinePassed, cancelPendingPayNow, bookingStatus } = disposition;
+  if (disposition.requiresReview) payment.requiresReview = true;
+  if (disposition.refundRequired) payment.refundRequired = true;
   let guardDocument;
   let guardName;
   if (hasSchedule) {
@@ -481,9 +518,13 @@ async function commitPayment(
   const bookingFields = { payment, status: bookingStatus, updatedAt: now };
   const bookingFieldPaths = ['payment', 'status', 'updatedAt'];
   if (cancelPendingPayNow) {
-    bookingFields.cancelReason = 'vnpay_cancelled';
+    bookingFields.cancelReason = deadlinePassed ? 'payment_timeout' : 'vnpay_cancelled';
     bookingFields.cancelledAt = now;
     bookingFieldPaths.push('cancelReason', 'cancelledAt');
+    if (deadlinePassed) {
+      bookingFields.expiredAt = now;
+      bookingFieldPaths.push('expiredAt');
+    }
   }
   const writes = [
     {
@@ -501,10 +542,12 @@ async function commitPayment(
           status: payment.status,
           responseCode: payment.responseCode,
           transactionNo: payment.transactionNo,
+          requiresReview: disposition.requiresReview,
+          refundRequired: disposition.refundRequired,
           updatedAt: now,
         }),
       },
-      updateMask: { fieldPaths: ['status', 'responseCode', 'transactionNo', 'updatedAt'] },
+      updateMask: { fieldPaths: ['status', 'responseCode', 'transactionNo', 'requiresReview', 'refundRequired', 'updatedAt'] },
       currentDocument: { updateTime: orderDocument.updateTime },
     },
   ];
@@ -539,9 +582,11 @@ async function commitPayment(
   });
   const notification = paymentNotification(booking, payment.status);
   const cancellationNotification = cancelPendingPayNow ? {
-    type: 'booking_cancelled',
-    title: 'Đặt lịch đã hủy',
-    message: `Giao dịch VNPay không thành công hoặc đã bị hủy. Lịch hẹn tại ${booking.salonName ?? 'salon'} đã được hủy và khung giờ được giải phóng.`,
+    type: deadlinePassed ? 'booking_payment_expired' : 'booking_cancelled',
+    title: deadlinePassed ? 'Lịch hẹn đã hủy do hết thời gian thanh toán' : 'Đặt lịch đã hủy',
+    message: deadlinePassed
+      ? `Lịch hẹn tại ${booking.salonName ?? 'salon'} đã hết thời gian giữ chỗ 3 phút. Khung giờ được giải phóng.`
+      : `Giao dịch VNPay không thành công hoặc đã bị hủy. Lịch hẹn tại ${booking.salonName ?? 'salon'} đã được hủy và khung giờ được giải phóng.`,
     salonId: booking.salonId,
     salonName: booking.salonName ?? '',
   } : null;
@@ -557,7 +602,9 @@ async function commitPayment(
           ...(cancellationNotification || notification),
           ...(payment.requiresReview ? {
             type: 'payment_review', title: 'Đã nhận kết quả thanh toán, cần đối soát',
-            message: 'Thanh toán đã được ghi nhận. Trạng thái lịch hẹn được giữ nguyên để quản trị viên đối soát.',
+            message: disposition.refundRequired
+              ? 'Đã ghi nhận giao dịch VNPay nhưng lịch hẹn đã hủy. Vui lòng liên hệ quản trị viên để đối soát và xử lý hoàn tiền; lịch không được khôi phục.'
+              : 'Thanh toán đã được ghi nhận. Trạng thái lịch hẹn được giữ nguyên để quản trị viên đối soát.',
           } : {}),
           bookingId: order.bookingId,
           createdAt: now,
@@ -575,6 +622,7 @@ async function commitPayment(
     },
   );
   if (!response.ok) throw new Error(`Firestore commit failed: ${await response.text()}`);
+  return disposition;
 }
 
 function firestoreUrl(projectId, path) {
@@ -698,9 +746,9 @@ function cors(response) {
   return new Response(response.body, { status: response.status, headers });
 }
 
-function resultPage(successful, message) {
-  const color = successful ? '#15803d' : '#b91c1c';
-  const title = successful ? 'Thanh toán thành công' : 'Thanh toán chưa thành công';
+function resultPage(successful, message, needsReview = false) {
+  const color = needsReview ? '#a16207' : successful ? '#15803d' : '#b91c1c';
+  const title = needsReview ? 'Thanh toán cần đối soát' : successful ? 'Thanh toán thành công' : 'Thanh toán chưa thành công';
   return `<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{font-family:Arial,sans-serif;background:#f7f8fc;display:grid;place-items:center;min-height:100vh;margin:0}.card{background:#fff;border-radius:18px;padding:34px;box-shadow:0 12px 36px #0002;text-align:center;max-width:480px}h1{color:${color}}p{line-height:1.5;color:#475569}</style></head><body><main class="card"><h1>${title}</h1><p>${escapeHtml(message)}</p><p>Bạn có thể đóng trang này và quay lại ứng dụng.</p></main></body></html>`;
 }
 

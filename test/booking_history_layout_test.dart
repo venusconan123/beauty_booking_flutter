@@ -9,6 +9,25 @@ Map<String, dynamic> booking(String status, [String? instant]) => {
 };
 
 void main() {
+  test('opens payment pending first only when unpaid reservations exist', () {
+    final pending = <String, dynamic>{
+      'status': 'pending',
+      'payment': {'choice': 'pay_now', 'status': 'pending'},
+    };
+    final confirmed = <String, dynamic>{
+      'status': 'confirmed',
+      'payment': {'choice': 'pay_later', 'status': 'unpaid'},
+    };
+    final cancelled = <String, dynamic>{
+      ...pending, 'status': 'cancelled',
+    };
+    expect(BookingHistoryLayout.initialSection([confirmed, pending]),
+      BookingHistorySection.paymentPending);
+    expect(BookingHistoryLayout.initialSection([confirmed, cancelled]),
+      BookingHistorySection.waiting);
+    expect(BookingHistoryLayout.initialSection([]), BookingHistorySection.waiting);
+  });
+
   final now = DateTime.parse('2026-11-20T02:00:00Z');
   test(
     'payment pending, waiting, serving, completed and cancelled are disjoint',

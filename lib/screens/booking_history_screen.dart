@@ -37,6 +37,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
   DateTime _clockNow = DateTime.now();
   BookingHistorySection _selectedSection = BookingHistorySection.waiting;
   String? _selectedSalonId;
+  bool _initialSectionSelected = false;
+  String? _autoFollowBookingId;
   Stream<QuerySnapshot<Map<String, dynamic>>>? _bookingStream;
   String? _bookingStreamUserId;
 
@@ -840,6 +842,9 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     // Recreate it only when the authenticated user changes.
     if (_bookingStream == null || _bookingStreamUserId != user.uid) {
       _bookingStreamUserId = user.uid;
+      _initialSectionSelected = false;
+      _autoFollowBookingId = null;
+      _selectedSalonId = null;
       _pendingPaymentExpiries.clear();
       _expiryRequests.clear();
       _bookingStream = FirebaseFirestore.instance
@@ -894,6 +899,40 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                 _expiryRequests.removeWhere(
                   (id) => !_pendingPaymentExpiries.containsKey(id),
                 );
+                if (!_initialSectionSelected && snapshot.hasData) {
+                  final pending = allBookings.where((booking) =>
+                    BookingHistoryLayout.belongs(
+                      booking.data(), BookingHistorySection.paymentPending,
+                    ),
+                  ).toList()
+                    ..sort((a, b) => _bookingCreatedAt(b).compareTo(_bookingCreatedAt(a)));
+                  if (pending.isNotEmpty || !snapshot.data!.metadata.isFromCache) {
+                    _initialSectionSelected = true;
+                    _selectedSection = BookingHistoryLayout.initialSection(
+                      allBookings.map((booking) => booking.data()),
+                    );
+                    _autoFollowBookingId = pending.isEmpty ? null : pending.first.id;
+                  }
+                }
+                // Follow the pending reservation's outcome, unless the
+                // customer has deliberately selected another view.
+                if (_autoFollowBookingId != null) {
+                  for (final booking in allBookings) {
+                    if (booking.id != _autoFollowBookingId) continue;
+                    final data = booking.data();
+                    final status = _effectiveStatus(data);
+                    if (status == 'confirmed' || status == 'cancelled') {
+                      _selectedSection = status == 'confirmed'
+                          ? BookingHistorySection.waiting
+                          : BookingHistorySection.cancelled;
+                      final salonId = data['salonId']?.toString();
+                      _selectedSalonId = sampleSalons.any((salon) => salon.id == salonId)
+                          ? salonId : null;
+                      _autoFollowBookingId = null;
+                    }
+                    break;
+                  }
+                }
                 final selectedSalonId =
                     _selectedSalonId ?? _defaultSalonId(allBookings);
                 final viewNow = DateTime.now();
@@ -1026,7 +1065,11 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
             padding: const EdgeInsets.only(right: 10),
             child: ChoiceChip(
               selected: selected,
-              onSelected: (_) => setState(() => _selectedSalonId = salon.id),
+              onSelected: (_) => setState(() {
+                _initialSectionSelected = true;
+                _autoFollowBookingId = null;
+                _selectedSalonId = salon.id;
+              }),
               avatar: Icon(
                 Icons.storefront_rounded,
                 size: 19,
@@ -1162,7 +1205,12 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
             padding: const EdgeInsets.only(right: 10),
             child: ChoiceChip(
               selected: selected,
-              onSelected: (_) => setState(() => _selectedSection = item.$1),
+              onSelected: (_) => setState(() {
+                _initialSectionSelected = true;
+                _autoFollowBookingId = null;
+                _selectedSection = item.$1;
+                _selectedSalonId = null;
+              }),
               avatar: Icon(item.$2, size: 19, color: selected ? _ink : _muted),
               label: Text(
                 '${item.$3} (${bookings.where((b) => b.data()['salonId'] == salonId && BookingHistoryLayout.belongs(b.data(), item.$1)).length})',
@@ -1494,7 +1542,14 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                     ],
                   ),
                   const SizedBox(height: 14),
-                  if (isPaid)
+                  if (isPaid && (payment['requiresReview'] == true ||
+                      payment['refundRequired'] == true))
+                    _paymentBanner(
+                      icon: Icons.info_outline_rounded,
+                      text: 'Đã ghi nhận giao dịch · Cần đối soát thanh toán',
+                      color: const Color(0xFFFFB648),
+                    )
+                  else if (isPaid)
                     _paymentBanner(
                       icon: Icons.verified_rounded,
                       text: payment['provider'] == 'vnpay'

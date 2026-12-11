@@ -161,7 +161,9 @@ class _NotificationScreenState extends State<NotificationScreen>
     'booking_services_updated' =>
       (Icons.design_services_rounded, const Color(0xFF59D38C)),
     'booking_completed' => (Icons.task_alt_rounded, const Color(0xFF63B3FF)),
-    'booking_cancelled' => (Icons.event_busy_rounded, const Color(0xFFFF6B6B)),
+    'booking_cancelled' || 'booking_payment_expired' =>
+      (Icons.event_busy_rounded, const Color(0xFFFF6B6B)),
+    'payment_review' => (Icons.info_outline_rounded, const Color(0xFFFFB648)),
     'payment_confirmed' => (Icons.verified_rounded, const Color(0xFF59D38C)),
     _ => (Icons.notifications_active_rounded, _gold),
   };

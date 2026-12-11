@@ -16,6 +16,8 @@ const {
   paymentCreationIsEnabled,
   VNPAY_HOLD_MS,
   shouldCancelUnpaidVnpayBooking,
+  payNowDeadlinePassed,
+  paymentDisposition,
 } = await import('../src/index.js');
 
 test('payment creation defaults closed independently from receipt processing', () => {
@@ -116,4 +118,32 @@ test('failed VNPAY payment cancels only a pending pay-now booking', () => {
   assert.equal(shouldCancelUnpaidVnpayBooking({
     status: 'pending', payment: { choice: 'pay_now' },
   }, 'paid'), false);
+});
+
+
+test('pay-now receipt confirms only before the three-minute deadline', () => {
+  const expiresAt = new Date('2030-01-01T00:03:00Z');
+  const booking = { status: 'pending', createdAt: new Date('2030-01-01T00:00:00Z'),
+    payment: { choice: 'pay_now', expiresAt } };
+  const order = { expiresAt };
+  const before = paymentDisposition(booking, order, 'paid', new Date(expiresAt.getTime() - 1), true);
+  assert.equal(before.bookingStatus, 'confirmed');
+  assert.equal(before.requiresReview, false);
+  for (const now of [expiresAt, new Date(expiresAt.getTime() + 1)]) {
+    const late = paymentDisposition(booking, order, 'paid', now, true);
+    assert.equal(late.bookingStatus, 'cancelled');
+    assert.equal(late.cancelPendingPayNow, true);
+    assert.equal(late.requiresReview, true);
+    assert.equal(late.refundRequired, true);
+  }
+  assert.equal(payNowDeadlinePassed({ ...booking, payment: { choice: 'pay_now' } }, {}, expiresAt), true);
+  assert.equal(payNowDeadlinePassed(booking, { expiresAt: new Date(expiresAt.getTime() + 60000) }, expiresAt), true);
+  const closed = paymentDisposition({ ...booking, status: 'cancelled' }, order, 'paid', expiresAt, true);
+  assert.equal(closed.bookingStatus, 'cancelled');
+  assert.equal(closed.refundRequired, true);
+  assert.equal(closed.cancelPendingPayNow, false);
+  const later = paymentDisposition({ ...booking, status: 'confirmed', payment: { choice: 'pay_later' } },
+    order, 'paid', expiresAt, true);
+  assert.equal(later.bookingStatus, 'confirmed');
+  assert.equal(later.requiresReview, false);
 });

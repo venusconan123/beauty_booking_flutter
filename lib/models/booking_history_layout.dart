@@ -24,6 +24,12 @@ class BookingHistoryLayout {
         time.toDate().isAfter(now);
   }
 
+  static BookingHistorySection initialSection(
+    Iterable<Map<String, dynamic>> bookings,
+  ) => bookings.any((data) => belongs(data, BookingHistorySection.paymentPending))
+      ? BookingHistorySection.paymentPending
+      : BookingHistorySection.waiting;
+
   static bool belongs(
     Map<String, dynamic> data,
     BookingHistorySection section,
