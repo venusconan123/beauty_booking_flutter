@@ -30,6 +30,63 @@ class RosterViewport extends StatelessWidget {
   );
 }
 
+/// A shift selector that separates the selected label from its time range
+/// so the dropdown arrow and text fit even inside a narrow mobile dialog.
+class RosterShiftPicker extends StatelessWidget {
+  const RosterShiftPicker({
+    super.key,
+    required this.code,
+    required this.onChanged,
+  });
+
+  final String code;
+  final ValueChanged<String> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final shift = rosterShifts.firstWhere((s) => s.code == code);
+    return DropdownButtonFormField<String>(
+      initialValue: code,
+      isExpanded: true,
+      itemHeight: null,
+      decoration: InputDecoration(
+        labelText: 'Ca làm / nghỉ',
+        helperText: shift.start == null
+            ? shift.label
+            : '${rosterClock(shift.start!)}–${rosterClock(shift.end!)}',
+        helperMaxLines: 2,
+      ),
+      selectedItemBuilder: (context) => [
+        for (final item in rosterShifts)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              '${item.code} • ${item.label}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+      ],
+      items: [
+        for (final item in rosterShifts)
+          DropdownMenuItem<String>(
+            value: item.code,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                '${item.code} • ${item.label}${item.start == null ? '' : ' ${rosterClock(item.start!)}–${rosterClock(item.end!)}'}',
+                softWrap: true,
+              ),
+            ),
+          ),
+      ],
+      onChanged: (value) {
+        if (value != null) onChanged(value);
+      },
+    );
+  }
+}
+
 /// Two synchronized vertical panes keep names frozen; only the day pane scrolls
 /// horizontally. Header rows are outside both vertical lists.
 class MonthlyRosterGrid extends StatefulWidget {
@@ -105,7 +162,13 @@ class _MonthlyRosterGridState extends State<MonthlyRosterGrid> {
     return LayoutBuilder(
       builder: (context, size) {
         final nameWidth = size.maxWidth < 500 ? 132.0 : 190.0;
-        const dayWidth = 68.0, rowHeight = 76.0, headerHeight = 50.0;
+        final textScale = MediaQuery.textScalerOf(context);
+        final scale = (textScale.scale(14) / 14).clamp(1.0, 3.0).toDouble();
+        final dayWidth = 68.0 * scale;
+        final rowHeight = 76.0 * scale;
+        final headerHeight = (50.0 * scale)
+            .clamp(0.0, size.maxHeight)
+            .toDouble();
         const ink = Color(0xff0b1623);
         const gold = Color(0xffd9ad60);
         const line = Color(0xffe2e6eb);
