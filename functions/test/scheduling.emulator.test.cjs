@@ -989,7 +989,7 @@ test('late pay-later: cancel at 15 minutes, release two slots and rebook the rem
   const d = await create(3);
   const ref = result => db.doc('bookings/' + result.bookingId);
   await ref(b).update({ status: 'confirmed', 'payment.status': 'paid' });
-  await ref(c).update({ status: 'in_service', serviceStartedAt: Timestamp.fromMillis(start) });
+  await ref(c).update({ status: 'in_service', serviceStartedAt: Timestamp.fromMillis(start), serviceExpectedEndAt: Timestamp.fromMillis(start + 30 * 60000) });
   await ref(d).update({ 'payment.status': 'paid' });
   const guard = db.doc('employee_days/' + employees[0] + '_' + date);
   const version = (await guard.get()).data().version;
