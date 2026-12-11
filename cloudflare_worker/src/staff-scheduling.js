@@ -7,7 +7,7 @@ import { RestFirestore, rosterHints } from './firestore-rest.js';
 const PROJECT = 'men-hair-booking';
 const METHODS = new Set(['linkStaffAccount', 'createStaffAccount', 'setStaffAccountActive',
   'saveRoster', 'saveShifts', 'cancelShift', 'swapShifts', 'swapShiftHours', 'createBooking',
-  'updateBookingServices', 'changeBookingStatus', 'recordBookingPayment',
+  'updateBookingServices', 'changeBookingStatus', 'recordBookingPayment', 'expirePendingVnpayBooking',
   'getAvailability', 'listBookableStaff', 'releaseStaleSlots', 'getBarberRatings', 'askSalonAssistant']);
 const STATUS = { 'invalid-argument': 400, unauthenticated: 401, 'permission-denied': 403,
   'not-found': 404, aborted: 409, 'already-exists': 409, 'failed-precondition': 412, 'resource-exhausted': 429, unavailable: 503 };
@@ -94,4 +94,10 @@ export async function handleScheduling(request, env, { tokenProvider, verifyUser
     return json({ error: { status: (error.code || 'unavailable').toUpperCase().replaceAll('-', '_'),
       message: status ? error.message : 'Chưa xác nhận được kết quả xử lý. Hãy thử lại cùng yêu cầu.' } }, status || 503);
   }
+}
+
+export async function runVnpayExpiry(env, tokenProvider) {
+  const db = new RestFirestore({ projectId: PROJECT, tokenProvider: () => tokenProvider(env) });
+  const scheduling = schedulingModule.createSchedulingHandlers(db, null);
+  return scheduling.expirePendingVnpayBookings();
 }

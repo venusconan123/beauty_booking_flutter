@@ -11,7 +11,7 @@ Map<String, dynamic> booking(String status, [String? instant]) => {
 void main() {
   final now = DateTime.parse('2026-11-20T02:00:00Z');
   test(
-    'waiting, serving, completed and cancelled are disjoint; payment does not revive history',
+    'payment pending, waiting, serving, completed and cancelled are disjoint',
     () {
       final rows = [
         booking('pending'),
@@ -37,15 +37,16 @@ void main() {
         );
       }
       expect(
-        rows
-            .where(
-              (r) => BookingHistoryLayout.belongs(
-                r,
-                BookingHistorySection.waiting,
-              ),
-            )
-            .length,
-        3,
+        rows.where((r) => BookingHistoryLayout.belongs(
+          r, BookingHistorySection.paymentPending,
+        )).length,
+        1,
+      );
+      expect(
+        rows.where((r) => BookingHistoryLayout.belongs(
+          r, BookingHistorySection.waiting,
+        )).length,
+        2,
       );
       expect(BookingHistoryLayout.status(rows.last), 'cancelled');
       expect(
@@ -54,6 +55,20 @@ void main() {
           BookingHistorySection.waiting,
         ),
         isFalse,
+      );
+      expect(
+        BookingHistoryLayout.belongs({
+          ...booking('pending'),
+          'payment': {'choice': 'pay_now', 'status': 'pending'},
+        }, BookingHistorySection.paymentPending),
+        isTrue,
+      );
+      expect(
+        BookingHistoryLayout.belongs({
+          ...booking('pending'),
+          'payment': {'choice': 'pay_later', 'status': 'unpaid'},
+        }, BookingHistorySection.waiting),
+        isTrue,
       );
     },
   );

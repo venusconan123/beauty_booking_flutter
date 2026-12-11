@@ -929,3 +929,44 @@ test('signed Worker callbacks share guards, survive cancellation races and never
     }
   } finally { globalThis.fetch = originalFetch; }
 });
+
+
+test('VNPAY pay-now booking expires after three minutes and releases every reserved slot', async () => {
+  let now = Date.UTC(2030, 0, 1);
+  const flow = createSchedulingHandlers(db, auth, { clock: () => now });
+  const employeeId = await employee();
+  await shift(employeeId);
+  const created = await flow.createBooking(customer(booking(employeeId, d1, 540, {
+    paymentChoice: 'pay_now',
+  })));
+  const ref = db.doc(`bookings/${created.bookingId}`);
+  const initial = (await ref.get()).data();
+  assert.equal(initial.status, 'pending');
+  assert.equal(initial.payment.choice, 'pay_now');
+  assert.equal(initial.payment.status, 'unpaid');
+  assert.equal(initial.payment.expiresAt.toMillis(), now + 180000);
+  const slots = await db.collection('booking_slots').where('bookingId', '==', created.bookingId).get();
+  assert.ok(slots.size > 0);
+  assert.ok(slots.docs.every((slot) => slot.data().state === 'active'));
+
+  now += 179999;
+  const early = await flow.expirePendingVnpayBooking(customer({ bookingId: created.bookingId }));
+  assert.equal(early.expired, false);
+  assert.equal((await ref.get()).data().status, 'pending');
+
+  now += 1;
+  const expired = await flow.expirePendingVnpayBooking(customer({ bookingId: created.bookingId }));
+  assert.equal(expired.expired, true);
+  const saved = (await ref.get()).data();
+  assert.equal(saved.status, 'cancelled');
+  assert.equal(saved.cancelReason, 'payment_timeout');
+  assert.equal(saved.payment.status, 'expired');
+  const released = await db.collection('booking_slots').where('bookingId', '==', created.bookingId).get();
+  assert.ok(released.docs.every((slot) => slot.data().state === 'released'));
+  const notice = await db.doc(`users/s2-customer/notifications/payment_expired_${created.bookingId}`).get();
+  assert.equal(notice.data().title, 'Lịch hẹn đã hủy do hết thời gian thanh toán');
+
+  const repeated = await flow.expirePendingVnpayBooking(customer({ bookingId: created.bookingId }));
+  assert.equal(repeated.expired, false);
+  assert.equal((await ref.get()).data().status, 'cancelled');
+});

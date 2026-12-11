@@ -91,6 +91,7 @@ class SchedulingService {
       'createBooking',
       'updateBookingServices',
       'changeBookingStatus',
+      'expirePendingVnpayBooking',
       'recordBookingPayment',
       'getAvailability',
       'listBookableStaff',

@@ -14,6 +14,8 @@ const {
   paymentNotification,
   canUsePaymentAccount,
   paymentCreationIsEnabled,
+  VNPAY_HOLD_MS,
+  shouldCancelUnpaidVnpayBooking,
 } = await import('../src/index.js');
 
 test('payment creation defaults closed independently from receipt processing', () => {
@@ -97,4 +99,21 @@ test('rejects unsigned IPN without changing payment state', async () => {
   );
   assert.deepEqual(await response.json(),
     { RspCode: '97', Message: 'Invalid signature' });
+});
+
+
+test('new VNPAY booking hold is exactly three minutes', () => {
+  assert.equal(VNPAY_HOLD_MS, 3 * 60 * 1000);
+});
+
+test('failed VNPAY payment cancels only a pending pay-now booking', () => {
+  assert.equal(shouldCancelUnpaidVnpayBooking({
+    status: 'pending', payment: { choice: 'pay_now' },
+  }, 'failed'), true);
+  assert.equal(shouldCancelUnpaidVnpayBooking({
+    status: 'confirmed', payment: { choice: 'pay_later' },
+  }, 'failed'), false);
+  assert.equal(shouldCancelUnpaidVnpayBooking({
+    status: 'pending', payment: { choice: 'pay_now' },
+  }, 'paid'), false);
 });

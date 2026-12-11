@@ -1,10 +1,16 @@
-import { handleScheduling } from './staff-scheduling.js';
+import { handleScheduling, runVnpayExpiry } from './staff-scheduling.js';
 const VNPAY_URL = 'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html';
+export const VNPAY_HOLD_MS = 3 * 60 * 1000;
 const FIREBASE_SCOPE = 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/cloud-platform';
 
 let cachedGoogleToken;
 
 export default {
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(runVnpayExpiry(env, googleAccessToken).catch((error) => {
+      console.error('Scheduled VNPAY expiry failed', error?.stack || error);
+    }));
+  },
   async fetch(request, env) {
     if (request.method === 'OPTIONS') return cors(new Response(null, { status: 204 }));
 
@@ -33,6 +39,11 @@ export default {
     }
   },
 };
+
+export function shouldCancelUnpaidVnpayBooking(booking, paymentStatus) {
+  return paymentStatus === 'failed' && booking.status === 'pending' &&
+    booking.payment?.choice === 'pay_now';
+}
 
 export function canPayBooking(booking) {
   return booking.status === 'confirmed' ||
@@ -85,18 +96,37 @@ async function createPayment(request, env) {
     return json({ message: 'Lịch hẹn đã được thanh toán.' }, 409);
   }
 
+  const now = new Date();
+  const paymentChoice = booking.payment?.choice || 'pay_later';
+  const storedExpiry = booking.payment?.expiresAt instanceof Date
+    ? booking.payment.expiresAt : null;
+  const createdAt = booking.createdAt instanceof Date ? booking.createdAt : null;
+  const isNewPayNowBooking = booking.status === 'pending' && paymentChoice === 'pay_now';
+  const expiresAt = isNewPayNowBooking
+    ? storedExpiry || (createdAt
+      ? new Date(createdAt.getTime() + VNPAY_HOLD_MS)
+      : new Date(now.getTime() + VNPAY_HOLD_MS))
+    : new Date(now.getTime() + VNPAY_HOLD_MS);
+  if (expiresAt.getTime() <= now.getTime()) {
+    return json({ message: 'Thời gian giữ chỗ 3 phút đã hết. Lịch hẹn sẽ được tự động hủy; vui lòng đặt lịch mới.' }, 410);
+  }
+  if (booking.payment?.status === 'pending' && booking.payment?.orderId &&
+      booking.payment?.expiresAt instanceof Date && booking.payment.expiresAt > now) {
+    return json({ message: 'Lịch hẹn đang có giao dịch VNPay chờ xử lý. Vui lòng hoàn tất giao dịch hiện tại.' }, 409);
+  }
+
   const amount = Number(booking.totalPrice || 0);
   if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(amount * 100)) {
     return json({ message: 'Số tiền thanh toán không hợp lệ.' }, 400);
   }
 
   const orderId = `${bookingId.replace(/[^A-Za-z0-9]/g, '').slice(0, 40)}${Date.now()}`;
-  const now = new Date();
   await createDocument(env, `payment_orders/${orderId}`, {
     bookingId,
     userId,
     amount,
     status: 'pending',
+    expiresAt,
     createdAt: now,
   });
 
@@ -105,9 +135,10 @@ async function createPayment(request, env) {
       provider: 'vnpay',
       environment: 'sandbox',
       status: 'pending',
-      choice: booking.payment?.choice || 'pay_later',
+      choice: paymentChoice,
       amount,
       orderId,
+      expiresAt,
     },
     updatedAt: now,
   }, bookingDocument.updateTime);
@@ -126,7 +157,7 @@ async function createPayment(request, env) {
     vnp_ReturnUrl: `${origin}/vnpay-return`,
     vnp_IpAddr: request.headers.get('CF-Connecting-IP') || '127.0.0.1',
     vnp_CreateDate: formatVietnamTime(now),
-    vnp_ExpireDate: formatVietnamTime(new Date(now.getTime() + 15 * 60 * 1000)),
+    vnp_ExpireDate: formatVietnamTime(expiresAt),
   };
 
   const query = sortedQuery(parameters);
@@ -162,8 +193,11 @@ async function handleReturn(url, env) {
       if (orderDocument && decodeFields(orderDocument.fields || {}).status === 'paid') {
         successful = true;
         message = 'Giao dịch đã được IPN xác nhận và lưu vào hệ thống.';
-      } else if (parameters.vnp_ResponseCode !== '00') {
-        message = 'Thanh toán không thành công hoặc đã bị hủy.';
+      } else if (parameters.vnp_ResponseCode !== '00' || parameters.vnp_TransactionStatus !== '00') {
+        const result = await processVnpayResult(url, env);
+        message = result.bookingCancelled
+          ? 'Giao dịch không thành công hoặc đã bị hủy. Lịch hẹn đã được hủy và khung giờ được giải phóng.'
+          : 'Thanh toán không thành công hoặc đã bị hủy.';
       }
     }
   } catch (error) {
@@ -201,22 +235,28 @@ export async function processVnpayResult(url, env) {
   if (order.status === 'paid') {
     return { code: '02', message: 'Order already confirmed', paid: true };
   }
-  if (order.status !== 'pending') {
+  if (!['pending', 'expired'].includes(order.status)) {
     return { code: '02', message: 'Order already processed', paid: false };
   }
 
   const bookingDocument = await getDocument(env, `bookings/${order.bookingId}`);
   if (!bookingDocument) return { code: '01', message: 'Booking not found', paid: false };
   const booking = decodeFields(bookingDocument.fields || {});
-  if (booking.userId !== order.userId ||
-      booking.payment?.status !== 'pending' ||
-      booking.payment?.orderId !== orderId ||
+  const lateExpiredBooking = order.status === 'expired' &&
+      booking.status === 'cancelled' && booking.cancelReason === 'payment_timeout' &&
+      booking.payment?.status === 'expired' && booking.payment?.orderId === orderId;
+  const activePayment = order.status === 'pending' &&
+      booking.payment?.status === 'pending' && booking.payment?.orderId === orderId;
+  if (booking.userId !== order.userId || (!activePayment && !lateExpiredBooking) ||
       Number(booking.totalPrice) !== Number(order.amount)) {
     return { code: '02', message: 'Booking no longer payable', paid: false };
   }
 
   const paid = parameters.vnp_ResponseCode === '00' &&
       parameters.vnp_TransactionStatus === '00';
+  if (lateExpiredBooking && !paid) {
+    return { code: '02', message: 'Booking payment already expired', paid: false };
+  }
   const now = new Date();
   const payment = {
     provider: 'vnpay',
@@ -245,6 +285,7 @@ export async function processVnpayResult(url, env) {
     code: '00',
     message: 'Confirm success',
     paid,
+    bookingCancelled: !paid && booking.status === 'pending' && booking.payment?.choice === 'pay_now',
   };
 }
 
@@ -320,6 +361,26 @@ async function googleAccessToken(env) {
     expiresAt: Date.now() + Number(data.expires_in || 3600) * 1000,
   };
   return cachedGoogleToken.value;
+}
+
+async function queryDocuments(env, collectionId, field, value) {
+  const account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  const token = await googleAccessToken(env);
+  const response = await fetch(
+    `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(account.project_id)}/databases/(default)/documents:runQuery`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          where: { fieldFilter: { field: { fieldPath: field }, op: 'EQUAL', value: encodeValue(value) } },
+        },
+      }),
+    },
+  );
+  if (!response.ok) throw new Error(`Firestore query failed: ${await response.text()}`);
+  return (await response.json()).filter((row) => row.document).map((row) => row.document);
 }
 
 async function getDocument(env, path) {
@@ -405,10 +466,10 @@ async function commitPayment(
     payment.requiresReview = true;
     if (booking.status === 'cancelled') payment.refundRequired = true;
   }
-  const bookingStatus = hasSchedule ? bookingStatusAfterPayment(
-    booking.status,
-    payment.status,
-  ) : booking.status;
+  const cancelPendingPayNow = shouldCancelUnpaidVnpayBooking(booking, payment.status);
+  const bookingStatus = cancelPendingPayNow
+    ? 'cancelled'
+    : hasSchedule ? bookingStatusAfterPayment(booking.status, payment.status) : booking.status;
   let guardDocument;
   let guardName;
   if (hasSchedule) {
@@ -417,17 +478,20 @@ async function commitPayment(
     guardDocument = await getDocument(env, guardPath);
     guardName = `${bookingName.slice(0, bookingName.indexOf('/bookings/'))}/${guardPath}`;
   }
+  const bookingFields = { payment, status: bookingStatus, updatedAt: now };
+  const bookingFieldPaths = ['payment', 'status', 'updatedAt'];
+  if (cancelPendingPayNow) {
+    bookingFields.cancelReason = 'vnpay_cancelled';
+    bookingFields.cancelledAt = now;
+    bookingFieldPaths.push('cancelReason', 'cancelledAt');
+  }
   const writes = [
     {
       update: {
         name: bookingName,
-        fields: encodeFields({
-          payment,
-          status: bookingStatus,
-          updatedAt: now,
-        }),
+        fields: encodeFields(bookingFields),
       },
-      updateMask: { fieldPaths: ['payment', 'status', 'updatedAt'] },
+      updateMask: { fieldPaths: bookingFieldPaths },
       currentDocument: { updateTime: bookingDocument.updateTime },
     },
     {
@@ -452,6 +516,17 @@ async function commitPayment(
     ...(guardDocument ? { updateMask: { fieldPaths: ['version', 'updatedAt'] } } : {}),
     currentDocument: guardDocument ? { updateTime: guardDocument.updateTime } : { exists: false },
   });
+  if (cancelPendingPayNow) {
+    const slots = await queryDocuments(env, 'booking_slots', 'bookingId', order.bookingId);
+    for (const slot of slots) {
+      if (decodeFields(slot.fields || {}).state === 'released') continue;
+      writes.push({
+        update: { name: slot.name, fields: encodeFields({ state: 'released', releasedAt: now }) },
+        updateMask: { fieldPaths: ['state', 'releasedAt'] },
+        currentDocument: { updateTime: slot.updateTime },
+      });
+    }
+  }
   const documentsRoot = bookingName.slice(0, bookingName.indexOf('/bookings/'));
   const orderKey = orderName.split('/').at(-1);
   writes.push({
@@ -463,7 +538,14 @@ async function commitPayment(
     currentDocument: { exists: false },
   });
   const notification = paymentNotification(booking, payment.status);
-  if (notification && order.userId) {
+  const cancellationNotification = cancelPendingPayNow ? {
+    type: 'booking_cancelled',
+    title: 'Đặt lịch đã hủy',
+    message: `Giao dịch VNPay không thành công hoặc đã bị hủy. Lịch hẹn tại ${booking.salonName ?? 'salon'} đã được hủy và khung giờ được giải phóng.`,
+    salonId: booking.salonId,
+    salonName: booking.salonName ?? '',
+  } : null;
+  if ((notification || cancellationNotification) && order.userId) {
     const documentsRoot = bookingName.slice(0, bookingName.indexOf('/bookings/'));
     const safeOrderId = String(payment.orderId || 'payment')
       .replace(/[^A-Za-z0-9_-]/g, '')
@@ -472,7 +554,7 @@ async function commitPayment(
       update: {
         name: `${documentsRoot}/users/${order.userId}/notifications/vnpay_${safeOrderId}`,
         fields: encodeFields({
-          ...notification,
+          ...(cancellationNotification || notification),
           ...(payment.requiresReview ? {
             type: 'payment_review', title: 'Đã nhận kết quả thanh toán, cần đối soát',
             message: 'Thanh toán đã được ghi nhận. Trạng thái lịch hẹn được giữ nguyên để quản trị viên đối soát.',

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -29,15 +31,74 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
   final Set<String> _editingBookingIds = <String>{};
   final BookingService _bookingService = BookingService();
   final Set<String> _cancellingBookingIds = <String>{};
+  final Set<String> _expiryRequests = <String>{};
+  final Map<String, DateTime> _pendingPaymentExpiries = <String, DateTime>{};
+  Timer? _paymentCountdownTimer;
+  DateTime _clockNow = DateTime.now();
   BookingHistorySection _selectedSection = BookingHistorySection.waiting;
   String? _selectedSalonId;
+
+  @override
+  void initState() {
+    super.initState();
+    _paymentCountdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() => _clockNow = DateTime.now());
+      for (final entry in _pendingPaymentExpiries.entries) {
+        if (!entry.value.isAfter(_clockNow) && _expiryRequests.add(entry.key)) {
+          unawaited(_expirePendingPaymentBooking(entry.key));
+        }
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _paymentCountdownTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _expirePendingPaymentBooking(String bookingId) async {
+    try {
+      final result = await SchedulingService().call('expirePendingVnpayBooking', {
+        'bookingId': bookingId,
+        'requestId': SchedulingService.requestId(),
+      });
+      if (result['expired'] != true) _expiryRequests.remove(bookingId);
+    } catch (error) {
+      // Cloudflare Cron is the server-side fallback if the app closes or the
+      // immediate expiry request cannot reach the Worker.
+      debugPrint('Could not request VNPAY expiry for $bookingId: $error');
+    }
+  }
+
+  DateTime? _paymentExpiry(
+    Map<String, dynamic> data,
+    Map<String, dynamic> payment,
+  ) {
+    final value = payment['expiresAt'];
+    if (value is Timestamp) return value.toDate();
+    if (value is DateTime) return value;
+    final createdAt = data['createdAt'];
+    if (payment['choice'] == 'pay_now' && createdAt is Timestamp) {
+      return createdAt.toDate().add(const Duration(minutes: 3));
+    }
+    return null;
+  }
+
+  String _countdownText(Duration remaining) {
+    final seconds = remaining.inSeconds < 0 ? 0 : remaining.inSeconds;
+    final minutes = (seconds ~/ 60).toString().padLeft(2, '0');
+    final rest = (seconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$rest';
+  }
 
   String _effectiveStatus(Map<String, dynamic> data) {
     return BookingHistoryLayout.status(data);
   }
 
-  bool _belongsToSelectedSection(String status) {
-    return BookingHistoryLayout.belongs({'status': status}, _selectedSection);
+  bool _belongsToSelectedSection(Map<String, dynamic> data) {
+    return BookingHistoryLayout.belongs(data, _selectedSection);
   }
 
   String _formatPrice(int price) => '${price ~/ 1000}.000đ';
@@ -739,7 +800,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     List<QueryDocumentSnapshot<Map<String, dynamic>>> bookings,
   ) {
     final sectionBookings = bookings.where((booking) {
-      return _belongsToSelectedSection(_effectiveStatus(booking.data()));
+      return _belongsToSelectedSection(booking.data());
     }).toList();
     final newestFirst = [...sectionBookings]
       ..sort(
@@ -803,9 +864,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                 final bookings =
                     allBookings.where((booking) {
                       final data = booking.data();
-                      final status = _effectiveStatus(data);
                       return data['salonId'] == selectedSalonId &&
-                          _belongsToSelectedSection(status);
+                          _belongsToSelectedSection(data);
                     }).toList()..sort((first, second) {
                       final timeComparison = BookingHistoryLayout.compare(
                         first.data(),
@@ -845,6 +905,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                               icon: Icons.event_note_rounded,
                               title: 'Chưa có lịch tại chi nhánh này',
                               message: switch (_selectedSection) {
+                                BookingHistorySection.paymentPending =>
+                                  'Không có lịch đang chờ thanh toán tại ${selectedSalon.name}.',
                                 BookingHistorySection.waiting =>
                                   'Chưa có lịch chờ phục vụ tại '
                                       '${selectedSalon.name}.',
@@ -1032,6 +1094,11 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     String salonId,
   ) {
     const items = <(BookingHistorySection, IconData, String)>[
+      (
+        BookingHistorySection.paymentPending,
+        Icons.hourglass_top_rounded,
+        'Chờ thanh toán',
+      ),
       (
         BookingHistorySection.waiting,
         Icons.event_available_rounded,
@@ -1247,11 +1314,28 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     final String paymentChoice = payment['choice']?.toString() ?? 'pay_later';
     final bool isPaid = paymentStatus == 'paid';
     final String status = _effectiveStatus(data);
+    final bool isPendingPayNow = rawStatus == 'pending' &&
+        paymentChoice == 'pay_now' && !isPaid;
+    final DateTime? paymentExpiresAt = isPendingPayNow
+        ? _paymentExpiry(data, payment)
+        : null;
+    if (isPendingPayNow && paymentExpiresAt != null) {
+      _pendingPaymentExpiries[bookingId] = paymentExpiresAt;
+    } else {
+      _pendingPaymentExpiries.remove(bookingId);
+    }
+    final Duration? paymentRemaining = paymentExpiresAt?.difference(_clockNow);
+    final bool paymentWindowExpired =
+        paymentRemaining != null && paymentRemaining <= Duration.zero;
+    final String statusText = status == 'cancelled' &&
+            data['cancelReason'] == 'payment_timeout'
+        ? 'Hết hạn thanh toán'
+        : _getStatusText(status);
     final bool isStartingPayment = _startingPaymentIds.contains(bookingId);
     final bool isEditingServices = _editingBookingIds.contains(bookingId);
     final bool canEditServices = BookingHistoryLayout.canEditServices(
       data,
-      DateTime.now(),
+      _clockNow,
     );
     final Color statusColor = _getStatusColor(status);
 
@@ -1320,7 +1404,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                         ),
                       ),
                       const SizedBox(width: 10),
-                      _statusChip(_getStatusText(status), statusColor),
+                      _statusChip(statusText, statusColor),
                     ],
                   ),
                   const SizedBox(height: 18),
@@ -1394,10 +1478,14 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                       text: 'Thanh toán sau tại salon',
                       color: _gold,
                     )
-                  else if (paymentStatus == 'pending')
+                  else if (isPendingPayNow)
                     _paymentBanner(
                       icon: Icons.hourglass_top_rounded,
-                      text: 'Đang chờ VNPAY xác nhận thanh toán',
+                      text: paymentWindowExpired
+                          ? 'Đã hết 3 phút. Đang hủy lịch và giải phóng khung giờ...'
+                          : paymentRemaining == null
+                          ? 'Đang chờ VNPAY xác nhận thanh toán'
+                          : 'Còn ${_countdownText(paymentRemaining)} để thanh toán VNPay',
                       color: const Color(0xFFFFB648),
                     ),
                   if (canEditServices) ...[
@@ -1442,10 +1530,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                   ],
                   if (status == 'completed')
                     _reviewPanel(bookingId: bookingId, booking: data),
-                  if (!isPaid &&
-                      (status == 'confirmed' ||
-                          (status == 'pending' &&
-                              paymentChoice == 'pay_now'))) ...[
+                  if (!isPaid && !paymentWindowExpired &&
+                      (status == 'confirmed' || isPendingPayNow)) ...[
                     const SizedBox(height: 14),
                     SizedBox(
                       width: double.infinity,

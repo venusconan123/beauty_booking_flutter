@@ -60,7 +60,7 @@ mã tra cứu và thời gian giao dịch trên trang lỗi để VNPAY kiểm t
 Source không thể tự phê duyệt terminal của VNPAY.
 
 Sau khi kích hoạt hoặc cập nhật đúng cặp cấu hình, tạo liên kết thanh toán mới từ app;
-không dùng lại liên kết cũ đã quá 15 phút. Trang lỗi 71 không phải bằng chứng đã trả
+không dùng lại liên kết cũ đã hết thời hạn 3 phút. Trang lỗi 71 không phải bằng chứng đã trả
 tiền; không tự đổi lịch sang `paid` để xử lý lỗi cổng thanh toán.
 
 ## 5. Triển khai Flutter và Firestore Rules
@@ -74,6 +74,8 @@ flutter analyze
 flutter run -d chrome
 ```
 
+Worker hiện có Cron Trigger mỗi phút để tự động hủy các lịch VNPay hết hạn. Sau khi thay đổi `wrangler.jsonc`, cần triển khai Worker để kích hoạt lịch chạy này.
+
 Trước khi dùng hai lựa chọn đặt lịch mới, triển khai lại Worker đã cập nhật:
 
 ```powershell
@@ -82,7 +84,7 @@ npm test
 npx wrangler deploy
 ```
 
-Ở màn hình xác nhận đặt lịch, khách có thể chọn **Thanh toán sau** (thanh toán tại salon) hoặc **Thanh toán ngay bằng VNPAY Sandbox**. Lựa chọn được lưu trong `payment.choice`. Lịch thanh toán sau được xác nhận tự động ngay khi tạo. Lịch thanh toán ngay chỉ ở trạng thái `pending` trong lúc chờ VNPAY và tự chuyển sang `confirmed` khi IPN hợp lệ báo thanh toán thành công. Nếu không mở được VNPAY, lịch vẫn đã được lưu; khách có thể thử lại trong **Lịch hẹn của tôi**.
+Ở màn hình xác nhận đặt lịch, khách có thể chọn **Thanh toán sau** (thanh toán tại salon) hoặc **Thanh toán ngay bằng VNPAY Sandbox**. Lựa chọn được lưu trong `payment.choice`. Lịch thanh toán sau được xác nhận tự động ngay khi tạo. Lịch thanh toán ngay chỉ giữ chỗ tối đa 3 phút ở trạng thái `pending`. Khi IPN hợp lệ xác nhận thanh toán, lịch chuyển sang `confirmed`. Nếu khách hủy giao dịch hoặc hết 3 phút chưa thanh toán, lịch tự chuyển sang `cancelled`, slot nhân viên được giải phóng và khách cần đặt lịch mới. Khi ứng dụng còn mở, bộ đếm gọi Worker để hết hạn đúng thời điểm; Cloudflare Cron chạy mỗi phút là cơ chế dự phòng khi khách đóng ứng dụng.
 
 Màn hình admin đọc Firestore để hiện **Thanh toán sau**, **Đang thanh toán qua VNPAY** hoặc **Đã thanh toán qua VNPAY Sandbox**. Chỉ IPN VNPAY có chữ ký hợp lệ và đúng số tiền mới cập nhật `payment.status` thành `paid`. Admin không cần xác nhận thủ công; màn hình quản lý chỉ giữ thao tác hoàn thành hoặc hủy lịch phù hợp.
 

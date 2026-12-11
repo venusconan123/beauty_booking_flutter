@@ -1,6 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
-enum BookingHistorySection { waiting, inService, completed, cancelled }
+enum BookingHistorySection { paymentPending, waiting, inService, completed, cancelled }
 
 class BookingHistoryLayout {
   static String status(Map<String, dynamic> data) {
@@ -28,10 +28,8 @@ class BookingHistoryLayout {
     Map<String, dynamic> data,
     BookingHistorySection section,
   ) => switch (section) {
-    BookingHistorySection.waiting => [
-      'pending',
-      'confirmed',
-    ].contains(status(data)),
+    BookingHistorySection.paymentPending => status(data) == 'pending',
+    BookingHistorySection.waiting => status(data) == 'confirmed',
     BookingHistorySection.inService => status(data) == 'in_service',
     BookingHistorySection.completed => status(data) == 'completed',
     BookingHistorySection.cancelled => status(data) == 'cancelled',
