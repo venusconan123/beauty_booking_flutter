@@ -45,8 +45,9 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     super.initState();
     _paymentCountdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
+      if (_pendingPaymentExpiries.isEmpty) return;
       setState(() => _clockNow = DateTime.now());
-      for (final entry in _pendingPaymentExpiries.entries) {
+      for (final entry in _pendingPaymentExpiries.entries.toList()) {
         if (!entry.value.isAfter(_clockNow) && _expiryRequests.add(entry.key)) {
           unawaited(_expirePendingPaymentBooking(entry.key));
         }
@@ -822,6 +823,10 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
   Widget build(BuildContext context) {
     final User? user = FirebaseAuth.instance.currentUser;
     if (user == null) {
+      _bookingStream = null;
+      _bookingStreamUserId = null;
+      _pendingPaymentExpiries.clear();
+      _expiryRequests.clear();
       return _pageShell(
         child: _messageState(
           icon: Icons.lock_outline_rounded,
@@ -835,6 +840,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     // Recreate it only when the authenticated user changes.
     if (_bookingStream == null || _bookingStreamUserId != user.uid) {
       _bookingStreamUserId = user.uid;
+      _pendingPaymentExpiries.clear();
+      _expiryRequests.clear();
       _bookingStream = FirebaseFirestore.instance
           .collection('bookings')
           .where('userId', isEqualTo: user.uid)
@@ -866,6 +873,27 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                     <QueryDocumentSnapshot<Map<String, dynamic>>>[
                       ...?snapshot.data?.docs,
                     ];
+                // Track every pending payment, not just cards in the selected tab.
+                _clockNow = DateTime.now();
+                _pendingPaymentExpiries.clear();
+                for (final booking in allBookings) {
+                  final data = booking.data();
+                  final payment = Map<String, dynamic>.from(
+                    data['payment'] as Map? ?? const <String, dynamic>{},
+                  );
+                  if (data['status'] != 'pending' ||
+                      payment['choice'] != 'pay_now' ||
+                      payment['status'] == 'paid') {
+                    continue;
+                  }
+                  final expiresAt = _paymentExpiry(data, payment);
+                  if (expiresAt != null) {
+                    _pendingPaymentExpiries[booking.id] = expiresAt;
+                  }
+                }
+                _expiryRequests.removeWhere(
+                  (id) => !_pendingPaymentExpiries.containsKey(id),
+                );
                 final selectedSalonId =
                     _selectedSalonId ?? _defaultSalonId(allBookings);
                 final viewNow = DateTime.now();
@@ -992,7 +1020,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
           final count = bookings.where((booking) {
             final data = booking.data();
             return data['salonId'] == salon.id &&
-                _belongsToSelectedSection(_effectiveStatus(data));
+                _belongsToSelectedSection(data);
           }).length;
           return Padding(
             padding: const EdgeInsets.only(right: 10),
@@ -1327,11 +1355,6 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     final DateTime? paymentExpiresAt = isPendingPayNow
         ? _paymentExpiry(data, payment)
         : null;
-    if (isPendingPayNow && paymentExpiresAt != null) {
-      _pendingPaymentExpiries[bookingId] = paymentExpiresAt;
-    } else {
-      _pendingPaymentExpiries.remove(bookingId);
-    }
     final Duration? paymentRemaining = paymentExpiresAt?.difference(_clockNow);
     final bool paymentWindowExpired =
         paymentRemaining != null && paymentRemaining <= Duration.zero;
