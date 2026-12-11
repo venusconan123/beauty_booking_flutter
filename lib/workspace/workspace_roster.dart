@@ -268,22 +268,9 @@ class _RosterPageState extends State<_RosterPage> {
                       style: const TextStyle(color: _muted),
                     ),
                     _gap(),
-                    DropdownButtonFormField<String>(
-                      initialValue: code,
-                      decoration: const InputDecoration(
-                        labelText: 'Ca làm / nghỉ',
-                      ),
-                      isExpanded: true,
-                      items: [
-                        for (final shift in rosterShifts)
-                          DropdownMenuItem(
-                            value: shift.code,
-                            child: Text(
-                              '${shift.code} • ${shift.label}${shift.start == null ? '' : ' ${clockText(shift.start!)}–${clockText(shift.end!)}'}',
-                            ),
-                          ),
-                      ],
-                      onChanged: (v) => update(() => code = v!),
+                    RosterShiftPicker(
+                      code: code,
+                      onChanged: (v) => update(() => code = v),
                     ),
                     if (code == 'T') ...[
                       _gap(),
@@ -295,6 +282,7 @@ class _RosterPageState extends State<_RosterPage> {
                             width: 165,
                             child: DropdownButtonFormField<int>(
                               initialValue: start,
+                              isExpanded: true,
                               decoration: const InputDecoration(
                                 labelText: 'Bắt đầu',
                               ),
@@ -312,6 +300,7 @@ class _RosterPageState extends State<_RosterPage> {
                             width: 165,
                             child: DropdownButtonFormField<int>(
                               initialValue: end,
+                              isExpanded: true,
                               decoration: const InputDecoration(
                                 labelText: 'Kết thúc',
                               ),
