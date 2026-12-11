@@ -111,6 +111,9 @@ async function createPayment(request, env) {
   if (booking.payment?.status === 'paid') {
     return json({ message: 'Lịch hẹn đã được thanh toán.' }, 409);
   }
+  if (booking.payment?.choice === 'pay_now' && isVnpayPaymentExpired(booking)) {
+    return json({ message: 'Đã hết thời hạn thanh toán VNPAY 3 phút. Lịch hẹn đang chờ hệ thống tự động hủy.' }, 409);
+  }
   if (booking.payment?.choice === 'pay_later' && booking.appointmentAt instanceof Date &&
       Date.now() >= booking.appointmentAt.getTime() + 15 * 60 * 1000) {
     return json({ message: 'Lịch thanh toán tại salon đã quá 15 phút kể từ giờ hẹn và không còn được thanh toán.' }, 409);
@@ -442,13 +445,18 @@ async function queryBookingSlots(env, bookingId) {
 
 
 
-function vnpayPaymentExpiryMs(booking) {
+export function vnpayPaymentExpiryMs(booking) {
   const explicit = booking.payment?.expiresAt instanceof Date
     ? booking.payment.expiresAt.getTime()
     : null;
   if (explicit !== null) return explicit;
   const created = booking.createdAt instanceof Date ? booking.createdAt.getTime() : null;
   return created === null ? null : created + VNPAY_HOLD_MS;
+}
+
+export function isVnpayPaymentExpired(booking, now = Date.now()) {
+  const expiry = vnpayPaymentExpiryMs(booking);
+  return expiry !== null && now >= expiry;
 }
 
 export async function expirePendingVnpayBookings(env, now = new Date()) {
