@@ -1,0 +1,29 @@
+name: VNPAY countdown regression tests
+
+on:
+  push:
+    branches:
+      - fix/vnpay-payment-countdown-ui
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  countdown-widget-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Install Flutter dependencies
+        run: flutter pub get
+      - name: Run VNPAY countdown widget tests
+        run: flutter test test/vnpay_expiry_countdown_test.dart
