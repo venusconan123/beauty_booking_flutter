@@ -14,6 +14,8 @@ const {
   paymentNotification,
   canUsePaymentAccount,
   paymentCreationIsEnabled,
+  vnpayPaymentExpiryMs,
+  isVnpayPaymentExpired,
 } = await import('../src/index.js');
 
 test('payment creation defaults closed independently from receipt processing', () => {
@@ -402,4 +404,21 @@ test('Cloudflare Cron preserves VNPAY 3-minute expiry and releases booking slots
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('VNPAY payment hold expires three minutes after booking creation', () => {
+  const createdAt = new Date('2030-01-01T12:00:00.000Z');
+  const booking = { createdAt, payment: { choice: 'pay_now', status: 'pending' } };
+  assert.equal(vnpayPaymentExpiryMs(booking), Date.parse('2030-01-01T12:03:00.000Z'));
+  assert.equal(isVnpayPaymentExpired(booking, Date.parse('2030-01-01T12:02:59.000Z')), false);
+  assert.equal(isVnpayPaymentExpired(booking, Date.parse('2030-01-01T12:03:00.000Z')), true);
+});
+
+test('explicit VNPAY expiry overrides the default three-minute hold', () => {
+  const booking = {
+    createdAt: new Date('2030-01-01T12:00:00.000Z'),
+    payment: { choice: 'pay_now', expiresAt: new Date('2030-01-01T12:02:00.000Z') },
+  };
+  assert.equal(vnpayPaymentExpiryMs(booking), Date.parse('2030-01-01T12:02:00.000Z'));
+  assert.equal(vnpayPaymentExpiryMs({ payment: { choice: 'pay_now' } }), null);
 });
