@@ -278,10 +278,11 @@ test('Cloudflare Cron rechecks booking state and never cancels a prepaid or alre
       env,
       { waitUntil(promise) { task = promise; } },
     );
-    assert.equal(task[0].status, 'fulfilled');
-    assert.deepEqual(task[0].value, { scanned: 0, expired: 0, failed: 0 });
-    assert.equal(task[1].status, 'fulfilled');
-    assert.deepEqual(task[1].value, { scanned: 1, cancelled: 0 });
+    const results = await task;
+    assert.equal(results[0].status, 'fulfilled');
+    assert.deepEqual(results[0].value, { scanned: 0, expired: 0, failed: 0 });
+    assert.equal(results[1].status, 'fulfilled');
+    assert.deepEqual(results[1].value, { scanned: 1, cancelled: 0 });
     assert.equal(committed, false);
   } finally {
     globalThis.fetch = originalFetch;
