@@ -148,6 +148,7 @@ test('Cloudflare free Cron cancels one overdue pay-later booking and atomically 
   const originalFetch = globalThis.fetch;
   let committed;
   let bookingQuery;
+  let payLaterQuery;
   try {
     globalThis.fetch = async (input, options = {}) => {
       const url = new URL(typeof input === 'string' ? input : input.url);
@@ -158,6 +159,10 @@ test('Cloudflare free Cron cancels one overdue pay-later booking and atomically 
         const query = JSON.parse(options.body).structuredQuery;
         const collection = query.from[0].collectionId;
         if (collection === 'bookings') {
+          const choice = query.where?.compositeFilter?.filters?.find((filter) =>
+            filter.fieldFilter?.field.fieldPath === 'payment.choice')?.fieldFilter?.value?.stringValue;
+          if (choice === 'pay_now') return Response.json([]);
+          payLaterQuery = query;
           bookingQuery = query;
           return Response.json([{ document: bookingDocument }]);
         }
@@ -182,13 +187,14 @@ test('Cloudflare free Cron cancels one overdue pay-later booking and atomically 
       { waitUntil(promise) { scheduledTask = promise; } },
     );
     const result = await scheduledTask;
-    assert.deepEqual(result, {
-      scanned: 1,
-      cancelled: 1,
-      bookingId,
-      releasedSlotCount: 3,
+    assert.equal(result[0].status, 'fulfilled');
+    assert.deepEqual(result[0].value, { scanned: 0, expired: 0, failed: 0 });
+    assert.equal(result[1].status, 'fulfilled');
+    assert.deepEqual(result[1].value, {
+      scanned: 1, cancelled: 1, bookingId, releasedSlotCount: 3,
     });
 
+    assert.equal(payLaterQuery.limit, 1);
     assert.equal(bookingQuery.limit, 1);
     assert.equal(bookingQuery.orderBy[0].field.fieldPath, 'appointmentAt');
     assert.equal(bookingQuery.orderBy[0].direction, 'ASCENDING');
@@ -244,6 +250,10 @@ test('Cloudflare Cron rechecks booking state and never cancels a prepaid or alre
       const url = new URL(typeof input === 'string' ? input : input.url);
       if (url.hostname === 'oauth2.googleapis.com') return Response.json({ access_token: 'cron-test-token-2', expires_in: 3600 });
       if (url.hostname === 'firestore.googleapis.com' && url.pathname.endsWith(':runQuery')) {
+        const query = JSON.parse(options.body).structuredQuery;
+        const choice = query.where?.compositeFilter?.filters?.find((filter) =>
+          filter.fieldFilter?.field.fieldPath === 'payment.choice')?.fieldFilter?.value?.stringValue;
+        if (choice === 'pay_now') return Response.json([]);
         return Response.json([{
           document: {
             name: 'projects/men-hair-booking/databases/(default)/documents/bookings/changed-booking',
@@ -268,8 +278,126 @@ test('Cloudflare Cron rechecks booking state and never cancels a prepaid or alre
       env,
       { waitUntil(promise) { task = promise; } },
     );
-    assert.deepEqual(await task, { scanned: 1, cancelled: 0 });
+    assert.equal(task[0].status, 'fulfilled');
+    assert.deepEqual(task[0].value, { scanned: 0, expired: 0, failed: 0 });
+    assert.equal(task[1].status, 'fulfilled');
+    assert.deepEqual(task[1].value, { scanned: 1, cancelled: 0 });
     assert.equal(committed, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test('Cloudflare Cron preserves VNPAY 3-minute expiry and releases booking slots, order, guard and notification', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const env = {
+    FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+      project_id: 'men-hair-booking',
+      client_email: 'cron-test@men-hair-booking.iam.gserviceaccount.com',
+      private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    }),
+  };
+  const now = new Date('2030-01-02T02:03:01.000Z');
+  const root = 'projects/men-hair-booking/databases/(default)/documents';
+  const bookingId = 'vnpay-expired-1';
+  const orderId = 'vnpay-order-1';
+  const booking = {
+    userId: 'customer-1',
+    barberId: 'barber-1',
+    salonId: 'salon_01',
+    salonName: 'Men Hair Center',
+    status: 'pending',
+    createdAt: new Date('2030-01-02T02:00:00.000Z'),
+    appointmentAt: new Date('2030-01-02T03:00:00.000Z'),
+    payment: { choice: 'pay_now', status: 'pending', orderId },
+  };
+  const bookingDocument = {
+    name: root + '/bookings/' + bookingId,
+    updateTime: '2030-01-02T02:03:00.000000Z',
+    fields: firestoreFields(booking).mapValue.fields,
+  };
+  const orderDocument = {
+    name: root + '/payment_orders/' + orderId,
+    updateTime: '2030-01-02T02:02:00.000000Z',
+    fields: firestoreFields({ status: 'pending' }).mapValue.fields,
+  };
+  const slots = ['a', 'b'].map((id) => ({
+    name: root + '/booking_slots/' + id,
+    updateTime: '2030-01-02T02:02:00.000000Z',
+    fields: firestoreFields({ bookingId, state: 'active' }).mapValue.fields,
+  }));
+  const guard = {
+    name: root + '/employee_days/barber-1_2030-01-02',
+    updateTime: '2030-01-02T02:02:00.000000Z',
+    fields: firestoreFields({ version: 4 }).mapValue.fields,
+  };
+  const originalFetch = globalThis.fetch;
+  let committed;
+  try {
+    globalThis.fetch = async (input, options = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      if (url.hostname === 'oauth2.googleapis.com') {
+        return Response.json({ access_token: 'vnpay-cron-test-token', expires_in: 3600 });
+      }
+      if (url.hostname === 'firestore.googleapis.com' && url.pathname.endsWith(':runQuery')) {
+        const query = JSON.parse(options.body).structuredQuery;
+        const choice = query.where?.compositeFilter?.filters?.find((filter) =>
+          filter.fieldFilter?.field.fieldPath === 'payment.choice')?.fieldFilter?.value?.stringValue;
+        if (choice === 'pay_later') return Response.json([]);
+        if (choice === 'pay_now') return Response.json([{ document: bookingDocument }]);
+        if (query.from[0].collectionId === 'booking_slots') {
+          return Response.json(slots.map((document) => ({ document })));
+        }
+      }
+      if (url.pathname.endsWith('/payment_orders/' + orderId)) return Response.json(orderDocument);
+      if (url.pathname.endsWith('/employee_days/barber-1_2030-01-02')) return Response.json(guard);
+      if (url.hostname === 'firestore.googleapis.com' && url.pathname.endsWith(':commit')) {
+        committed = JSON.parse(options.body);
+        return Response.json({ commitTime: now.toISOString() });
+      }
+      throw new Error('Unexpected VNPAY expiry test request: ' + url.href);
+    };
+
+    const result = await (async () => {
+      let task;
+      await worker.scheduled(
+        { scheduledTime: now.getTime(), cron: '* * * * *' },
+        env,
+        { waitUntil(promise) { task = promise; } },
+      );
+      return task;
+    })();
+    assert.equal(result[0].status, 'fulfilled');
+    assert.deepEqual(result[0].value, {
+      scanned: 1, expired: 1, bookingId, releasedSlotCount: 2,
+    });
+    assert.equal(result[1].status, 'fulfilled');
+    assert.deepEqual(result[1].value, { scanned: 0, cancelled: 0 });
+
+    const writes = committed.writes;
+    const bookingWrite = writes.find((write) => write.update?.name.endsWith('/bookings/' + bookingId));
+    assert.equal(bookingWrite.update.fields.status.stringValue, 'cancelled');
+    assert.equal(bookingWrite.update.fields.cancellationReason.stringValue, 'payment_timeout');
+    assert.equal(bookingWrite.update.fields.payment.mapValue.fields.status.stringValue, 'expired');
+    assert.deepEqual(bookingWrite.currentDocument, { updateTime: bookingDocument.updateTime });
+
+    const orderWrite = writes.find((write) => write.update?.name.endsWith('/payment_orders/' + orderId));
+    assert.equal(orderWrite.update.fields.status.stringValue, 'expired');
+    assert.deepEqual(orderWrite.currentDocument, { updateTime: orderDocument.updateTime });
+
+    const slotWrites = writes.filter((write) => write.update?.name.includes('/booking_slots/'));
+    assert.equal(slotWrites.length, 2);
+    assert.ok(slotWrites.every((write) =>
+      write.update.fields.state.stringValue === 'released' &&
+      write.update.fields.releaseReason.stringValue === 'payment_timeout'));
+
+    const guardWrite = writes.find((write) => write.update?.name.endsWith('/employee_days/barber-1_2030-01-02'));
+    assert.equal(guardWrite.update.fields.version.integerValue, '5');
+    const audit = writes.find((write) => write.update?.name.endsWith('/audit_events/payment_timeout_' + bookingId));
+    assert.equal(audit.update.fields.action.stringValue, 'booking.expire.payment_timeout');
+    const notification = writes.find((write) => write.update?.name.endsWith('/users/customer-1/notifications/payment_expired_' + bookingId));
+    assert.equal(notification.update.fields.type.stringValue, 'booking_payment_expired');
   } finally {
     globalThis.fetch = originalFetch;
   }
