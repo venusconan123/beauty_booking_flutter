@@ -70,3 +70,17 @@ test('Workers fetch keeps its global receiver for both Auth and Firestore', asyn
   const db = new RestFirestore(options);
   assert.equal((await db.doc('test/one').get()).exists, false);
 });
+
+
+test('no-show query uses nested payment fields and IN filters with the exact composite index', async () => {
+  let query;
+  const db = new RestFirestore({ projectId: 'demo-men-hair-booking', tokenProvider: async () => 'owner',
+    fetchImpl: async (_, options) => { query = JSON.parse(options.body).structuredQuery; return Response.json([]); } });
+  await db.collection('bookings').where('status', 'in', ['pending', 'confirmed'])
+    .where('payment.choice', '==', 'pay_later').where('payment.status', 'in', ['unpaid', 'pending', 'failed'])
+    .where('appointmentAt', '<=', primitives.Timestamp.fromMillis(1893538800000)).limit(5).get();
+  assert.deepEqual(query.where.compositeFilter.filters.map(x => [x.fieldFilter.field.fieldPath, x.fieldFilter.op]), [
+    ['status', 'IN'], ['payment.choice', 'EQUAL'], ['payment.status', 'IN'], ['appointmentAt', 'LESS_THAN_OR_EQUAL'],
+  ]);
+  assert.equal(query.limit, 5);
+});

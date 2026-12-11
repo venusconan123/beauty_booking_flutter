@@ -18,6 +18,7 @@ const {
   shouldCancelUnpaidVnpayBooking,
   payNowDeadlinePassed,
   paymentDisposition,
+  latePayLaterDeadlinePassed,
 } = await import('../src/index.js');
 
 test('payment creation defaults closed independently from receipt processing', () => {
@@ -146,4 +147,24 @@ test('pay-now receipt confirms only before the three-minute deadline', () => {
     order, 'paid', expiresAt, true);
   assert.equal(later.bookingStatus, 'confirmed');
   assert.equal(later.requiresReview, false);
+});
+
+
+test('no-show deadline does not resurrect late pay-later receipts or cancel prepaid or in-service bookings', () => {
+  const appointmentAt = new Date('2030-01-02T02:00:00Z');
+  const b = { appointmentAt, status: 'confirmed', payment: { choice: 'pay_later', status: 'pending' } };
+  const before = new Date(appointmentAt.getTime() + 899999);
+  const deadline = new Date(appointmentAt.getTime() + 900000);
+  assert.equal(latePayLaterDeadlinePassed(b, before), false);
+  assert.equal(latePayLaterDeadlinePassed(b, deadline), true);
+  assert.equal(paymentDisposition(b, {}, 'paid', before, true).bookingStatus, 'confirmed');
+  const late = paymentDisposition(b, {}, 'paid', deadline, true);
+  assert.equal(late.bookingStatus, 'cancelled');
+  assert.equal(late.refundRequired, true);
+  assert.equal(late.cancelPendingPayNow, false);
+  for (const protectedBooking of [
+    { ...b, payment: { choice: 'pay_now', status: 'paid' } },
+    { ...b, payment: { choice: 'pay_later', status: 'paid' } },
+    { ...b, status: 'in_service' },
+  ]) assert.equal(latePayLaterDeadlinePassed(protectedBooking, deadline), false);
 });

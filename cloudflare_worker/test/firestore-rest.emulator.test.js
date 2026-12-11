@@ -213,3 +213,43 @@ test('REST adapter: a full month is atomic and fits the Workers Free HTTP budget
   assert.equal(shifts.docs.filter((row) => row.data().status === 'scheduled').length, 31);
   assert.ok(requests < 40, `${requests} Firestore requests leaves room for Auth and OAuth`);
 });
+
+
+test('REST adapter: original VNPAY expiry and 15-minute no-show both free slots through actual Firestore transactions', { skip: !enabled }, async () => {
+  const date = '2029-12-28';
+  const start = dayStart(date) + 540 * 60000;
+  now = dayStart(date);
+  const employeeId = 'rest-no-show-employee';
+  await sdk.doc('employees/' + employeeId).set({ name: 'No-show test', salonId: 'salon_01', isActive: true });
+  await sdk.doc('services/rest-no-show45').set({ name: '45 min', price: 100000, durationMinutes: 45, isActive: true });
+  await api().saveShifts(request('rest-admin', { employeeId, salonId: 'salon_01', dates: [date], startMinute: 540, endMinute: 1020 }));
+  const create = (appointmentAt, paymentChoice) => api().createBooking(request('rest-customer', {
+    barberId: employeeId, salonId: 'salon_01', serviceIds: ['rest-no-show45'], appointmentAt,
+    userPhone: '0901234567', paymentChoice,
+  }));
+  const prepaid = await create(start, 'pay_now');
+  const bookingRef = id => sdk.doc('bookings/' + id);
+  const slots = id => sdk.collection('booking_slots').where('bookingId', '==', id).get();
+  const original = (await bookingRef(prepaid.bookingId).get()).data();
+  assert.equal(original.payment.expiresAt.toMillis(), now + 180000);
+  now += 179999;
+  assert.equal((await api().expirePendingVnpayBooking(request('rest-customer', { bookingId: prepaid.bookingId }))).expired, false);
+  now++;
+  assert.equal((await api().expirePendingVnpayBooking(request('rest-customer', { bookingId: prepaid.bookingId }))).expired, true);
+  assert.ok((await slots(prepaid.bookingId)).docs.every(s => s.data().state === 'released'));
+  const later = await create(start, 'pay_later');
+  const lateSlots = await slots(later.bookingId);
+  assert.equal(lateSlots.size, 2);
+  now = start + 900000;
+  const result = await api().expireLatePayLaterBookings();
+  assert.equal(result.failed, 0);
+  assert.equal((await bookingRef(later.bookingId).get()).data().status, 'cancelled');
+  assert.ok((await slots(later.bookingId)).docs.every(s => s.data().state === 'released'));
+  await sdk.doc('services/rest-no-show30').set({ name: '30 min', price: 80000, durationMinutes: 30, isActive: true });
+  const next = await api().createBooking(request('rest-customer', {
+    barberId: employeeId, salonId: 'salon_01', serviceIds: ['rest-no-show30'],
+    appointmentAt: start + 1800000, userPhone: '0901234567', paymentChoice: 'pay_later',
+  }));
+  assert.equal((await bookingRef(next.bookingId).get()).data().status, 'confirmed');
+  now = Date.UTC(2030, 0, 1);
+});

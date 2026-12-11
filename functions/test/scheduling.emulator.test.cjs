@@ -970,3 +970,56 @@ test('VNPAY pay-now booking expires after three minutes and releases every reser
   assert.equal(repeated.expired, false);
   assert.equal((await ref.get()).data().status, 'cancelled');
 });
+
+
+test('late pay-later: cancel at 15 minutes, release two slots and rebook the remaining 30 minutes; protect prepaid and in-service', async () => {
+  const date = '2029-12-29';
+  const start = dayStart(date) + 540 * 60000;
+  let now = dayStart(date);
+  const flow = createSchedulingHandlers(db, auth, { clock: () => now });
+  await db.doc('services/s2-45-no-show').set({ name: '45 minute service', price: 100000, durationMinutes: 45, isActive: true });
+  const employees = await Promise.all(Array.from({ length: 4 }, () => employee()));
+  for (const employeeId of employees) {
+    await flow.saveShifts(admin({ employeeId, salonId: 'salon_01', dates: [date], startMinute: 540, endMinute: 1020 }));
+  }
+  const create = (i, extra = {}) => flow.createBooking(customer(booking(employees[i], date, 540, extra)));
+  const a = await create(0, { serviceIds: ['s2-45-no-show'] });
+  const b = await create(1, { paymentChoice: 'pay_now' });
+  const c = await create(2);
+  const d = await create(3);
+  const ref = result => db.doc('bookings/' + result.bookingId);
+  await ref(b).update({ status: 'confirmed', 'payment.status': 'paid' });
+  await ref(c).update({ status: 'in_service', serviceStartedAt: Timestamp.fromMillis(start) });
+  await ref(d).update({ 'payment.status': 'paid' });
+  const guard = db.doc('employee_days/' + employees[0] + '_' + date);
+  const version = (await guard.get()).data().version;
+  const slots = () => db.collection('booking_slots').where('bookingId', '==', a.bookingId).get();
+  assert.equal((await slots()).size, 2);
+  assert.ok((await slots()).docs.every(s => s.data().state === 'active'));
+
+  now = start + 15 * 60000 - 1;
+  assert.equal((await flow.expireLatePayLaterBookings()).failed, 0);
+  assert.equal((await ref(a).get()).data().status, 'confirmed');
+  await denied(flow.createBooking(customer(booking(employees[0], date, 570))), 'failed-precondition');
+
+  now += 1;
+  assert.equal((await flow.expireLatePayLaterBookings()).failed, 0);
+  const saved = (await ref(a).get()).data();
+  assert.equal(saved.status, 'cancelled');
+  assert.equal(saved.cancelReason, 'late_arrival_timeout');
+  assert.ok((await slots()).docs.every(s => s.data().state === 'released'));
+  assert.equal((await guard.get()).data().version, version + 1);
+  assert.equal((await db.doc('users/s2-customer/notifications/late_arrival_' + a.bookingId).get()).exists, true);
+  assert.equal((await ref(b).get()).data().status, 'confirmed');
+  assert.equal((await ref(c).get()).data().status, 'in_service');
+  assert.equal((await ref(d).get()).data().status, 'confirmed');
+  await flow.expireLatePayLaterBookings();
+  assert.equal((await guard.get()).data().version, version + 1);
+
+  const available = await flow.getAvailability(customer({ salonId: 'salon_01', dateKey: date, barberId: employees[0], serviceIds: ['s2-cut'] }));
+  assert.ok(available.slots.some(s => s.time === '09:30' && s.employeeIds.includes(employees[0])));
+  assert.ok(!available.slots.some(s => s.time === '09:00'));
+  const next = await flow.createBooking(customer(booking(employees[0], date, 570)));
+  assert.equal((await ref(next).get()).data().status, 'confirmed');
+  assert.equal((await db.collection('booking_slots').where('bookingId', '==', next.bookingId).get()).size, 1);
+});
