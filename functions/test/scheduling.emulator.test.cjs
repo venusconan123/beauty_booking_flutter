@@ -1006,3 +1006,27 @@ test('signed Worker callbacks share guards, survive cancellation races and never
     assert.equal(lateNotice.data().type, 'payment_review');
   } finally { globalThis.fetch = originalFetch; }
 });
+
+
+test('immediate VNPay expiry callable cancels only the owner booking and releases slots at the exact deadline', async () => {
+  let now = Date.UTC(2030, 0, 1);
+  const flow = createSchedulingHandlers(db, auth, { clock: () => now });
+  const employeeId = await employee();
+  await shift(employeeId);
+  const created = await flow.createBooking(customer(booking(employeeId, d1, 540, { paymentChoice: 'pay_now' })));
+  const ref = db.doc('bookings/' + created.bookingId);
+  const initial = (await ref.get()).data();
+  assert.equal(initial.payment.expiresAt.toMillis(), now + 180000);
+  await denied(flow.expirePendingVnpayBooking(request('s2-staff', { bookingId: created.bookingId })), 'permission-denied');
+  now += 179999;
+  assert.equal((await flow.expirePendingVnpayBooking(customer({ bookingId: created.bookingId }))).expired, false);
+  assert.equal((await ref.get()).data().status, 'pending');
+  now += 1;
+  const result = await flow.expirePendingVnpayBooking(customer({ bookingId: created.bookingId }));
+  assert.equal(result.expired, true);
+  assert.equal(result.releasedSlotCount, 1);
+  assert.equal((await ref.get()).data().status, 'cancelled');
+  assert.equal((await ref.get()).data().payment.status, 'expired');
+  const slots = await db.collection('booking_slots').where('bookingId', '==', created.bookingId).get();
+  assert.ok(slots.docs.every(slot => slot.data().state === 'released'));
+});

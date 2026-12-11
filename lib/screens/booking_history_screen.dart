@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -29,8 +31,63 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
   final Set<String> _startingPaymentIds = <String>{};
   final Set<String> _editingBookingIds = <String>{};
   final Set<String> _cancellingBookingIds = <String>{};
+  final Set<String> _expiryRequests = <String>{};
+  final Map<String, DateTime> _pendingPaymentExpiries = <String, DateTime>{};
+  Timer? _paymentCountdownTimer;
+  DateTime _clockNow = DateTime.now();
+  Stream<QuerySnapshot<Map<String, dynamic>>>? _bookingStream;
+  String? _bookingStreamUserId;
   _BookingSection _selectedSection = _BookingSection.registered;
   String? _selectedSalonId;
+
+  @override
+  void initState() {
+    super.initState();
+    _paymentCountdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted || _pendingPaymentExpiries.isEmpty) return;
+      setState(() => _clockNow = DateTime.now());
+      for (final entry in _pendingPaymentExpiries.entries.toList()) {
+        if (!entry.value.isAfter(_clockNow) && _expiryRequests.add(entry.key)) {
+          unawaited(_expirePendingPaymentBooking(entry.key));
+        }
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _paymentCountdownTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _expirePendingPaymentBooking(String bookingId) async {
+    try {
+      final result = await SchedulingService().call('expirePendingVnpayBooking', {
+        'bookingId': bookingId,
+        'requestId': SchedulingService.requestId(),
+      });
+      if (result['expired'] != true) _expiryRequests.remove(bookingId);
+    } catch (error) {
+      _expiryRequests.remove(bookingId);
+      debugPrint('Could not request VNPAY expiry for $bookingId: $error');
+    }
+  }
+
+  DateTime? _paymentExpiry(Map<String, dynamic> data, Map<String, dynamic> payment) {
+    final value = payment['expiresAt'];
+    if (value is Timestamp) return value.toDate();
+    if (value is DateTime) return value;
+    final createdAt = data['createdAt'];
+    if (payment['choice'] == 'pay_now' && createdAt is Timestamp) {
+      return createdAt.toDate().add(const Duration(minutes: 3));
+    }
+    return null;
+  }
+
+  String _countdownText(Duration remaining) {
+    final seconds = remaining.inSeconds < 0 ? 0 : remaining.inSeconds;
+    return '${(seconds ~/ 60).toString().padLeft(2, '0')}:${(seconds % 60).toString().padLeft(2, '0')}';
+  }
 
   String _effectiveStatus(Map<String, dynamic> data) {
     final status = data['status']?.toString() ?? 'pending';
@@ -748,10 +805,16 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
       );
     }
 
-    final bookingStream = FirebaseFirestore.instance
-        .collection('bookings')
-        .where('userId', isEqualTo: user.uid)
-        .snapshots();
+    if (_bookingStream == null || _bookingStreamUserId != user.uid) {
+      _bookingStreamUserId = user.uid;
+      _pendingPaymentExpiries.clear();
+      _expiryRequests.clear();
+      _bookingStream = FirebaseFirestore.instance
+          .collection('bookings')
+          .where('userId', isEqualTo: user.uid)
+          .snapshots();
+    }
+    final bookingStream = _bookingStream!;
 
     return _pageShell(
       child: Column(
@@ -778,6 +841,16 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                     <QueryDocumentSnapshot<Map<String, dynamic>>>[
                       ...?snapshot.data?.docs,
                     ];
+                _clockNow = DateTime.now();
+                _pendingPaymentExpiries.clear();
+                for (final booking in allBookings) {
+                  final data = booking.data();
+                  final payment = Map<String, dynamic>.from(data['payment'] as Map? ?? const <String, dynamic>{});
+                  if (data['status'] != 'pending' || payment['choice'] != 'pay_now' || payment['status'] == 'paid') continue;
+                  final expiresAt = _paymentExpiry(data, payment);
+                  if (expiresAt != null) _pendingPaymentExpiries[booking.id] = expiresAt;
+                }
+                _expiryRequests.removeWhere((id) => !_pendingPaymentExpiries.containsKey(id));
                 final selectedSalonId =
                     _selectedSalonId ?? _defaultSalonId(allBookings);
                 final bookings =
@@ -1123,6 +1196,10 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     final String paymentStatus = payment['status']?.toString() ?? 'unpaid';
     final String paymentChoice = payment['choice']?.toString() ?? 'pay_later';
     final bool isPaid = paymentStatus == 'paid';
+    final bool isPendingPayNow = rawStatus == 'pending' && paymentChoice == 'pay_now' && !isPaid;
+    final DateTime? paymentExpiresAt = isPendingPayNow ? _paymentExpiry(data, payment) : null;
+    final Duration? paymentRemaining = paymentExpiresAt?.difference(_clockNow);
+    final bool paymentWindowExpired = paymentRemaining != null && paymentRemaining <= Duration.zero;
     final String status = _effectiveStatus(data);
     final bool isStartingPayment = _startingPaymentIds.contains(bookingId);
     final bool isEditingServices = _editingBookingIds.contains(bookingId);
@@ -1274,10 +1351,14 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                       text: 'Thanh toán sau tại salon',
                       color: _gold,
                     )
-                  else if (paymentStatus == 'pending')
+                  else if (isPendingPayNow)
                     _paymentBanner(
                       icon: Icons.hourglass_top_rounded,
-                      text: 'Đang chờ VNPAY xác nhận thanh toán',
+                      text: paymentWindowExpired
+                          ? 'Đã hết 3 phút. Đang hủy lịch và giải phóng khung giờ...'
+                          : paymentRemaining == null
+                              ? 'Đang chờ VNPAY xác nhận thanh toán'
+                              : 'Còn ${_countdownText(paymentRemaining)} để thanh toán VNPay',
                       color: const Color(0xFFFFB648),
                     ),
                   if (canEditServices) ...[
@@ -1328,10 +1409,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                   ],
                   if (status == 'completed')
                     _reviewPanel(bookingId: bookingId, booking: data),
-                  if (!isPaid &&
-                      (status == 'confirmed' ||
-                          (status == 'pending' &&
-                              paymentChoice == 'pay_now'))) ...[
+                  if (!isPaid && !paymentWindowExpired &&
+                      (status == 'confirmed' || isPendingPayNow)) ...[
                     const SizedBox(height: 14),
                     SizedBox(
                       width: double.infinity,

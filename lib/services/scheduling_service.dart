@@ -91,6 +91,7 @@ class SchedulingService {
       'updateBookingServices',
       'changeBookingStatus',
       'recordBookingPayment',
+      'expirePendingVnpayBooking',
       'getAvailability',
       'listBookableStaff',
       'getBarberRatings',
