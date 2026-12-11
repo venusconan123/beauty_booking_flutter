@@ -55,7 +55,9 @@ class _VnpayExpiryCountdownState extends State<VnpayExpiryCountdown> {
   @override
   Widget build(BuildContext context) {
     final remaining = widget.expiresAt.difference(_now);
-    final totalSeconds = remaining.inSeconds < 0 ? 0 : remaining.inSeconds;
+    final totalSeconds = remaining.inMilliseconds <= 0
+        ? 0
+        : (remaining.inMilliseconds / 1000).ceil();
     final minutes = (totalSeconds ~/ 60).toString().padLeft(2, '0');
     final seconds = (totalSeconds % 60).toString().padLeft(2, '0');
     final color = _isExpired ? _expiredColor : _gold;

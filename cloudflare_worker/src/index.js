@@ -142,6 +142,8 @@ async function createPayment(request, env) {
       choice: booking.payment?.choice || 'pay_later',
       amount,
       orderId,
+      ...(booking.payment?.choice === 'pay_now' && vnpayPaymentExpiryMs(booking) !== null
+        ? { expiresAt: new Date(vnpayPaymentExpiryMs(booking)) } : {}),
     },
     updatedAt: now,
   }, bookingDocument.updateTime);
@@ -262,6 +264,8 @@ export async function processVnpayResult(url, env) {
     transactionNo: String(parameters.vnp_TransactionNo || ''),
     bankCode: String(parameters.vnp_BankCode || ''),
     responseCode: String(parameters.vnp_ResponseCode || ''),
+    ...(booking.payment?.choice === 'pay_now' && vnpayPaymentExpiryMs(booking) !== null
+      ? { expiresAt: new Date(vnpayPaymentExpiryMs(booking)) } : {}),
   };
   if (paid) payment.paidAt = now;
 

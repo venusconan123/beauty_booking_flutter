@@ -30,7 +30,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
   final Set<String> _startingPaymentIds = <String>{};
   final Set<String> _editingBookingIds = <String>{};
   final Set<String> _cancellingBookingIds = <String>{};
-  final Set<String> _expiredVnpayBookingIds = <String>{};
+  String? _bookingStreamUserId;
+  Stream<QuerySnapshot<Map<String, dynamic>>>? _bookingStream;
   _BookingSection _selectedSection = _BookingSection.registered;
   String? _selectedSalonId;
 
@@ -762,10 +763,13 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
       );
     }
 
-    final bookingStream = FirebaseFirestore.instance
-        .collection('bookings')
-        .where('userId', isEqualTo: user.uid)
-        .snapshots();
+    if (_bookingStreamUserId != user.uid || _bookingStream == null) {
+      _bookingStreamUserId = user.uid;
+      _bookingStream = FirebaseFirestore.instance
+          .collection('bookings')
+          .where('userId', isEqualTo: user.uid)
+          .snapshots();
+    }
 
     return _pageShell(
       child: Column(
@@ -773,7 +777,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
           _sectionSelector(),
           Expanded(
             child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-              stream: bookingStream,
+              stream: _bookingStream,
               builder: (context, snapshot) {
                 if (snapshot.connectionState == ConnectionState.waiting) {
                   return const Center(
@@ -1138,7 +1142,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     final String paymentChoice = payment['choice']?.toString() ?? 'pay_later';
     final DateTime? vnpayExpiryAt = _vnpayExpiryAt(data);
     final bool vnpayExpired = vnpayExpiryAt != null &&
-        (!DateTime.now().isBefore(vnpayExpiryAt) || _expiredVnpayBookingIds.contains(bookingId));
+        !DateTime.now().isBefore(vnpayExpiryAt);
     final bool isPaid = paymentStatus == 'paid';
     final String status = _effectiveStatus(data);
     final bool isStartingPayment = _startingPaymentIds.contains(bookingId);
@@ -1302,12 +1306,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                     VnpayExpiryCountdown(
                       key: ValueKey('vnpay-expiry-$bookingId'),
                       expiresAt: vnpayExpiryAt,
-                      onExpiredChanged: (expired) {
-                        if (!mounted || expired == _expiredVnpayBookingIds.contains(bookingId)) return;
-                        setState(() {
-                          if (expired) { _expiredVnpayBookingIds.add(bookingId); }
-                          else { _expiredVnpayBookingIds.remove(bookingId); }
-                        });
+                      onExpiredChanged: (_) {
+                        if (mounted) setState(() {});
                       },
                     ),
                   ],
