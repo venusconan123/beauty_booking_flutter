@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../widgets/vnpay_expiry_countdown.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -29,6 +30,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
   final Set<String> _startingPaymentIds = <String>{};
   final Set<String> _editingBookingIds = <String>{};
   final Set<String> _cancellingBookingIds = <String>{};
+  final Set<String> _expiredVnpayBookingIds = <String>{};
   _BookingSection _selectedSection = _BookingSection.registered;
   String? _selectedSalonId;
 
@@ -706,6 +708,18 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     );
   }
 
+  DateTime? _vnpayExpiryAt(Map<String, dynamic> data) {
+    final payment = data['payment'];
+    if (payment is! Map || payment['choice'] != 'pay_now') return null;
+    final explicitExpiry = payment['expiresAt'];
+    if (explicitExpiry is Timestamp) return explicitExpiry.toDate();
+    if (explicitExpiry is DateTime) return explicitExpiry;
+    final createdAt = data['createdAt'];
+    if (createdAt is Timestamp) return createdAt.toDate().add(const Duration(minutes: 3));
+    if (createdAt is DateTime) return createdAt.add(const Duration(minutes: 3));
+    return null;
+  }
+
   DateTime _bookingCreatedAt(
     QueryDocumentSnapshot<Map<String, dynamic>> booking,
   ) {
@@ -1122,6 +1136,9 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
     );
     final String paymentStatus = payment['status']?.toString() ?? 'unpaid';
     final String paymentChoice = payment['choice']?.toString() ?? 'pay_later';
+    final DateTime? vnpayExpiryAt = _vnpayExpiryAt(data);
+    final bool vnpayExpired = vnpayExpiryAt != null &&
+        (!DateTime.now().isBefore(vnpayExpiryAt) || _expiredVnpayBookingIds.contains(bookingId));
     final bool isPaid = paymentStatus == 'paid';
     final String status = _effectiveStatus(data);
     final bool isStartingPayment = _startingPaymentIds.contains(bookingId);
@@ -1280,6 +1297,20 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                       text: 'Đang chờ VNPAY xác nhận thanh toán',
                       color: const Color(0xFFFFB648),
                     ),
+                  if (rawStatus == 'pending' && paymentChoice == 'pay_now' && !isPaid && vnpayExpiryAt != null) ...[
+                    const SizedBox(height: 10),
+                    VnpayExpiryCountdown(
+                      key: ValueKey('vnpay-expiry-$bookingId'),
+                      expiresAt: vnpayExpiryAt,
+                      onExpiredChanged: (expired) {
+                        if (!mounted || expired == _expiredVnpayBookingIds.contains(bookingId)) return;
+                        setState(() {
+                          if (expired) { _expiredVnpayBookingIds.add(bookingId); }
+                          else { _expiredVnpayBookingIds.remove(bookingId); }
+                        });
+                      },
+                    ),
+                  ],
                   if (canEditServices) ...[
                     const SizedBox(height: 14),
                     SizedBox(
@@ -1337,7 +1368,7 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                       width: double.infinity,
                       height: 50,
                       child: FilledButton.icon(
-                        onPressed: isStartingPayment
+                        onPressed: isStartingPayment || vnpayExpired
                             ? null
                             : () => _startVnpayPayment(context, bookingId),
                         icon: isStartingPayment
@@ -1350,9 +1381,11 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
                               )
                             : const Icon(Icons.account_balance_wallet_rounded),
                         label: Text(
-                          isStartingPayment
-                              ? 'Đang mở VNPAY...'
-                              : 'Thanh toán bằng VNPAY',
+                          vnpayExpired
+                              ? 'Đã hết thời gian thanh toán'
+                              : isStartingPayment
+                                  ? 'Đang mở VNPAY...'
+                                  : 'Thanh toán bằng VNPAY',
                           style: const TextStyle(fontWeight: FontWeight.w800),
                         ),
                         style: FilledButton.styleFrom(
