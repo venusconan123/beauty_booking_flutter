@@ -2,6 +2,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
+import '../widgets/admin_editor_dialog.dart';
+
 import '../data/sample_salons.dart';
 
 class AdminNotificationScreen extends StatefulWidget {
@@ -25,11 +27,14 @@ class _AdminNotificationScreenState extends State<AdminNotificationScreen> {
     String salonId = 'all';
     bool sending = false;
 
-    await showDialog<void>(
+    final saved = await showAdminEditorDialog<bool>(
       context: context,
-      barrierDismissible: false,
+      controllers: [titleController, messageController],
       builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
+        builder: (context, setDialogState) => PopScope(
+          canPop: !sending,
+          child: AlertDialog(
+            insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
           backgroundColor: _surface,
           title: const Text(
             'Tạo thông báo mới',
@@ -50,6 +55,7 @@ class _AdminNotificationScreenState extends State<AdminNotificationScreen> {
                   const SizedBox(height: 14),
                   DropdownButtonFormField<String>(
                     initialValue: salonId,
+                    isExpanded: true,
                     dropdownColor: _field,
                     style: const TextStyle(color: Colors.white),
                     decoration: _decoration(
@@ -103,6 +109,7 @@ class _AdminNotificationScreenState extends State<AdminNotificationScreen> {
               onPressed: sending
                   ? null
                   : () async {
+                      if (sending) return;
                       final title = titleController.text.trim();
                       final message = messageController.text.trim();
                       if (title.isEmpty || message.isEmpty) {
@@ -115,6 +122,7 @@ class _AdminNotificationScreenState extends State<AdminNotificationScreen> {
                         );
                         return;
                       }
+                      FocusScope.of(context).unfocus();
                       setDialogState(() => sending = true);
                       try {
                         final selectedSalon = salonId == 'all'
@@ -135,20 +143,20 @@ class _AdminNotificationScreenState extends State<AdminNotificationScreen> {
                                   FirebaseAuth.instance.currentUser?.uid ?? '',
                               'createdAt': FieldValue.serverTimestamp(),
                             });
-                        if (!dialogContext.mounted) return;
-                        Navigator.of(dialogContext).pop();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Đã gửi thông báo đến khách hàng.'),
-                            backgroundColor: Colors.green,
-                          ),
-                        );
-                      } on FirebaseException catch (error) {
+                        if (!dialogContext.mounted ||
+                            ModalRoute.of(dialogContext)?.isCurrent != true) {
+                          return;
+                        }
+                        Navigator.of(dialogContext).pop(true);
+                      } catch (error) {
+                        if (!dialogContext.mounted || !context.mounted) return;
                         setDialogState(() => sending = false);
-                        if (!context.mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(this.context).showSnackBar(
                           SnackBar(
-                            content: Text('Không thể gửi: ${error.message}'),
+                            content: Text(error is FirebaseException
+                                ? 'Không thể gửi: ${error.message ?? error.code}'
+                                : 'Không thể gửi thông báo. Vui lòng thử lại.'),
                             backgroundColor: Colors.red,
                           ),
                         );
@@ -167,11 +175,17 @@ class _AdminNotificationScreenState extends State<AdminNotificationScreen> {
               ),
             ),
           ],
+          ),
         ),
       ),
     );
-    titleController.dispose();
-    messageController.dispose();
+    if (!mounted || saved != true) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Đã gửi thông báo đến khách hàng.'),
+        backgroundColor: Colors.green,
+      ),
+    );
   }
 
   InputDecoration _decoration({required String label, required IconData icon}) {

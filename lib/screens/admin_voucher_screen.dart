@@ -1,6 +1,8 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
+import '../widgets/admin_editor_dialog.dart';
+
 class AdminVoucherScreen extends StatefulWidget {
   const AdminVoucherScreen({super.key});
 
@@ -51,11 +53,14 @@ class _AdminVoucherScreenState extends State<AdminVoucherScreen> {
     bool isActive = data['isActive'] as bool? ?? true;
     bool saving = false;
 
-    await showDialog<void>(
+    final saved = await showAdminEditorDialog<bool>(
       context: context,
-      barrierDismissible: false,
+      controllers: [codeController, titleController, descriptionController, percentController, minimumController, usageLimitController],
       builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
+        builder: (context, setDialogState) => PopScope(
+          canPop: !saving,
+          child: AlertDialog(
+            insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
           backgroundColor: _surface,
           title: Text(
             document == null ? 'Tạo voucher mới' : 'Chỉnh sửa voucher',
@@ -81,26 +86,37 @@ class _AdminVoucherScreenState extends State<AdminVoucherScreen> {
                     maxLines: 3,
                   ),
                   const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _input(
-                          percentController,
-                          'Giảm (%)',
-                          Icons.percent_rounded,
-                          number: true,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _input(
-                          minimumController,
-                          'Đơn tối thiểu (đ)',
-                          Icons.payments_outlined,
-                          number: true,
-                        ),
-                      ),
-                    ],
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final percentField = _input(
+                        percentController,
+                        'Giảm (%)',
+                        Icons.percent_rounded,
+                        number: true,
+                      );
+                      final minimumField = _input(
+                        minimumController,
+                        'Đơn tối thiểu (đ)',
+                        Icons.payments_outlined,
+                        number: true,
+                      );
+                      if (constraints.maxWidth < 380) {
+                        return Column(
+                          children: [
+                            percentField,
+                            const SizedBox(height: 12),
+                            minimumField,
+                          ],
+                        );
+                      }
+                      return Row(
+                        children: [
+                          Expanded(child: percentField),
+                          const SizedBox(width: 12),
+                          Expanded(child: minimumField),
+                        ],
+                      );
+                    },
                   ),
                   const SizedBox(height: 12),
                   _input(
@@ -154,6 +170,7 @@ class _AdminVoucherScreenState extends State<AdminVoucherScreen> {
               onPressed: saving
                   ? null
                   : () async {
+                      if (saving) return;
                       final code = codeController.text.trim().toUpperCase();
                       final title = titleController.text.trim();
                       final percent = int.tryParse(percentController.text);
@@ -180,6 +197,7 @@ class _AdminVoucherScreenState extends State<AdminVoucherScreen> {
                         );
                         return;
                       }
+                      FocusScope.of(context).unfocus();
                       setDialogState(() => saving = true);
                       final values = <String, dynamic>{
                         'code': code,
@@ -220,21 +238,23 @@ class _AdminVoucherScreenState extends State<AdminVoucherScreen> {
                         } else {
                           await document.reference.update(values);
                         }
-                        if (dialogContext.mounted) {
-                          Navigator.pop(dialogContext);
+                        if (!dialogContext.mounted ||
+                            ModalRoute.of(dialogContext)?.isCurrent != true) {
+                          return;
                         }
-                      } on FirebaseException catch (error) {
+                        Navigator.pop(dialogContext, true);
+                      } catch (error) {
+                        if (!dialogContext.mounted || !context.mounted) return;
                         setDialogState(() => saving = false);
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                error.message ?? 'Không thể lưu voucher.',
-                              ),
-                              backgroundColor: Colors.red,
-                            ),
-                          );
-                        }
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(this.context).showSnackBar(
+                          SnackBar(
+                            content: Text(error is FirebaseException
+                                ? error.message ?? 'Không thể lưu voucher.'
+                                : 'Không thể lưu voucher. Vui lòng thử lại.'),
+                            backgroundColor: Colors.red,
+                          ),
+                        );
                       }
                     },
               icon: saving
@@ -247,16 +267,19 @@ class _AdminVoucherScreenState extends State<AdminVoucherScreen> {
               label: Text(saving ? 'Đang lưu...' : 'Lưu voucher'),
             ),
           ],
+          ),
         ),
       ),
     );
-
-    codeController.dispose();
-    titleController.dispose();
-    descriptionController.dispose();
-    percentController.dispose();
-    minimumController.dispose();
-    usageLimitController.dispose();
+    if (!mounted || saved != true) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(document == null
+            ? 'Đã tạo voucher thành công.'
+            : 'Đã cập nhật voucher thành công.'),
+        backgroundColor: Colors.green,
+      ),
+    );
   }
 
   Widget _input(
