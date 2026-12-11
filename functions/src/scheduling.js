@@ -12,6 +12,7 @@ const SALONS = {
 };
 const OFFSET = 7 * 3600000;
 const DAY = 86400000;
+const LATE_ARRIVAL_GRACE_MS = 15 * 60 * 1000;
 const fail = (code, message) => { throw new HttpsError(code, message); };
 function id(value) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value)) fail('invalid-argument', 'Mã định danh không hợp lệ.');
@@ -505,6 +506,10 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
       if (data.status === 'completed' && !(staffAction ? old.status === 'in_service' : ['confirmed', 'in_service'].includes(effectiveStatus))) fail('failed-precondition', 'Cần bắt đầu phục vụ trước khi hoàn thành lịch.');
       const start = milliseconds(old.appointmentAt); if (start === null) fail('failed-precondition', 'Lịch cũ thiếu thời gian.');
       const serviceNow = clock();
+      if (data.status === 'in_service' && old.payment?.choice === 'pay_later' &&
+          old.payment?.status !== 'paid' && serviceNow >= start + LATE_ARRIVAL_GRACE_MS) {
+        fail('failed-precondition', 'Lịch thanh toán tại salon đã quá 15 phút kể từ giờ hẹn và không thể bắt đầu phục vụ.');
+      }
       if (data.status === 'in_service' && dateKey(start) !== dateKey(serviceNow)) {
         fail('failed-precondition', 'Chỉ bắt đầu phục vụ lịch hẹn trong ngày hôm nay.');
       }
@@ -641,6 +646,72 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
     const ratings = new Map((await employeeRatings(db, activeProfiles.map(s => s.id))).map(r => [r.employeeId, r]));
     return { employees: activeProfiles.map(s => ({ ...s.data(), ...ratings.get(s.id), id: s.id })) };
   }
+
+  async function expireLatePayLaterBookings() {
+    const cutoff = clock() - LATE_ARRIVAL_GRACE_MS;
+    const candidates = await db.collection('bookings')
+      .where('status', '==', 'confirmed')
+      .where('payment.choice', '==', 'pay_later')
+      .where('payment.status', 'in', ['unpaid', 'pending', 'failed'])
+      .where('appointmentAt', '<=', Timestamp.fromMillis(cutoff))
+      .limit(100)
+      .get();
+    let cancelled = 0;
+    for (const candidate of candidates.docs) {
+      const changed = await db.runTransaction(async (tx) => {
+        const ref = db.doc('bookings/' + id(candidate.id));
+        const snapshot = await tx.get(ref);
+        if (!snapshot.exists) return false;
+        const booking = snapshot.data();
+        const start = milliseconds(booking.appointmentAt);
+        if (booking.status !== 'confirmed' || booking.payment?.choice !== 'pay_later' ||
+            booking.payment?.status === 'paid' || start === null ||
+            start + LATE_ARRIVAL_GRACE_MS > clock()) return false;
+
+        const cache = new Map();
+        if (typeof booking.barberId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId)) {
+          await loadDay(tx, booking.barberId, dateKey(start), cache);
+        }
+        const slots = await tx.get(db.collection('booking_slots').where('bookingId', '==', ref.id));
+        const release = slots.docs.filter((slot) => slot.data().state !== 'released');
+        const stamp = FieldValue.serverTimestamp();
+        tx.update(ref, {
+          status: 'cancelled',
+          cancellationReason: 'late_arrival_timeout',
+          cancelledAt: stamp,
+          cancelledBy: 'system',
+          autoCancelled: true,
+          updatedAt: stamp,
+        });
+        for (const slot of release) tx.update(slot.ref, {
+          state: 'released',
+          releasedAt: stamp,
+          releaseReason: 'late_arrival_timeout',
+        });
+        if (cache.size) guards(tx, cache);
+        audit(tx, 'booking.auto_cancel_late_arrival', 'system',
+          { bookingId: ref.id, status: booking.status, paymentChoice: booking.payment?.choice,
+            paymentStatus: booking.payment?.status, appointmentAt: booking.appointmentAt },
+          { bookingId: ref.id, status: 'cancelled', cancellationReason: 'late_arrival_timeout',
+            releasedSlotCount: release.length });
+        if (typeof booking.userId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(booking.userId)) {
+          tx.create(db.doc('users/' + booking.userId + '/notifications/late_arrival_' + ref.id), {
+            type: 'booking_cancelled',
+            title: 'Lịch hẹn đã tự động hủy',
+            message: 'Lịch hẹn tại ' + (booking.salonName || 'salon') +
+              ' đã tự động hủy vì bạn chưa đến trong vòng 15 phút sau giờ hẹn. Toàn bộ khung giờ đã được giải phóng để khách khác có thể đặt.',
+            bookingId: ref.id,
+            salonId: booking.salonId || '',
+            createdAt: stamp,
+          });
+        }
+        return true;
+      });
+      if (changed) cancelled++;
+    }
+    return { scanned: candidates.size, cancelled };
+  }
+
   async function releaseStaleSlots(request) {
     const user = await identity(request, true); const salonId = request.data?.salonId;
     if (!SALONS[salonId]) fail('invalid-argument', 'Chi nhánh không hợp lệ.');
@@ -658,6 +729,6 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
       return { count: release.length };
     });
   }
-  return { saveRoster, saveShifts, cancelShift, swapShifts, createBooking, updateBookingServices, changeBookingStatus, recordBookingPayment, getAvailability, listBookableStaff, releaseStaleSlots };
+  return { saveRoster, saveShifts, cancelShift, swapShifts, createBooking, updateBookingServices, changeBookingStatus, recordBookingPayment, getAvailability, listBookableStaff, expireLatePayLaterBookings, releaseStaleSlots };
 }
 module.exports = { createSchedulingHandlers, dateKey, dayStart };

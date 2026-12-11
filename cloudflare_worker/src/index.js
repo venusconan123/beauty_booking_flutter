@@ -84,6 +84,10 @@ async function createPayment(request, env) {
   if (booking.payment?.status === 'paid') {
     return json({ message: 'Lịch hẹn đã được thanh toán.' }, 409);
   }
+  if (booking.payment?.choice === 'pay_later' && booking.appointmentAt instanceof Date &&
+      Date.now() >= booking.appointmentAt.getTime() + 15 * 60 * 1000) {
+    return json({ message: 'Lịch thanh toán tại salon đã quá 15 phút kể từ giờ hẹn và không còn được thanh toán.' }, 409);
+  }
 
   const amount = Number(booking.totalPrice || 0);
   if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(amount * 100)) {
@@ -382,6 +386,33 @@ export function paymentNotification(booking, paymentStatus) {
   };
 }
 
+
+async function queryBookingSlots(env, bookingId) {
+  const account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  const token = await googleAccessToken(env);
+  const response = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' + encodeURIComponent(account.project_id) +
+      '/databases/(default)/documents:runQuery',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'booking_slots' }],
+          where: { fieldFilter: {
+            field: { fieldPath: 'bookingId' },
+            op: 'EQUAL',
+            value: { stringValue: bookingId },
+          } },
+        },
+      }),
+    },
+  );
+  if (!response.ok) throw new Error('Firestore slot query failed: ' + await response.text());
+  const rows = await response.json();
+  return rows.filter((row) => row.document).map((row) => row.document);
+}
+
 async function commitPayment(
   env,
   bookingDocument,
@@ -399,16 +430,20 @@ async function commitPayment(
     /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId) &&
     booking.appointmentAt instanceof Date && Number.isFinite(booking.appointmentAt.getTime());
   const terminal = ['cancelled', 'completed'].includes(booking.status);
+  const latePayLater = payment.status === 'paid' && booking.status === 'confirmed' &&
+    booking.payment?.choice === 'pay_later' && hasSchedule &&
+    now.getTime() >= booking.appointmentAt.getTime() + 15 * 60 * 1000;
   // A late valid bank receipt is financial evidence, never permission to revive
-  // a closed booking or invent a missing legacy assignment.
-  if (payment.status === 'paid' && (terminal || !hasSchedule)) {
+  // a closed booking or retain a pay-later reservation after its arrival grace period.
+  if (payment.status === 'paid' && (terminal || !hasSchedule || latePayLater)) {
     payment.requiresReview = true;
-    if (booking.status === 'cancelled') payment.refundRequired = true;
+    if (booking.status === 'cancelled' || latePayLater) payment.refundRequired = true;
   }
-  const bookingStatus = hasSchedule ? bookingStatusAfterPayment(
+  const bookingStatus = latePayLater ? 'cancelled' : hasSchedule ? bookingStatusAfterPayment(
     booking.status,
     payment.status,
   ) : booking.status;
+  const lateSlots = latePayLater ? await queryBookingSlots(env, order.bookingId) : [];
   let guardDocument;
   let guardName;
   if (hasSchedule) {
@@ -425,9 +460,16 @@ async function commitPayment(
           payment,
           status: bookingStatus,
           updatedAt: now,
+          ...(latePayLater ? {
+            cancellationReason: 'late_arrival_timeout',
+            cancelledAt: now,
+            cancelledBy: 'system',
+            autoCancelled: true,
+          } : {}),
         }),
       },
-      updateMask: { fieldPaths: ['payment', 'status', 'updatedAt'] },
+      updateMask: { fieldPaths: ['payment', 'status', 'updatedAt', ...(latePayLater ?
+        ['cancellationReason', 'cancelledAt', 'cancelledBy', 'autoCancelled'] : [])] },
       currentDocument: { updateTime: bookingDocument.updateTime },
     },
     {
@@ -452,13 +494,26 @@ async function commitPayment(
     ...(guardDocument ? { updateMask: { fieldPaths: ['version', 'updatedAt'] } } : {}),
     currentDocument: guardDocument ? { updateTime: guardDocument.updateTime } : { exists: false },
   });
+  for (const slotDocument of lateSlots) {
+    const slot = decodeFields(slotDocument.fields || {});
+    if (slot.state === 'released') continue;
+    writes.push({
+      update: {
+        name: slotDocument.name,
+        fields: encodeFields({ state: 'released', releasedAt: now, releaseReason: 'late_arrival_timeout' }),
+      },
+      updateMask: { fieldPaths: ['state', 'releasedAt', 'releaseReason'] },
+      currentDocument: { updateTime: slotDocument.updateTime },
+    });
+  }
   const documentsRoot = bookingName.slice(0, bookingName.indexOf('/bookings/'));
   const orderKey = orderName.split('/').at(-1);
   writes.push({
     update: { name: `${documentsRoot}/audit_events/payment_${orderKey}`, fields: encodeFields({
       action: 'payment.record', actorType: 'vnpay-worker', bookingId: order.bookingId,
       orderId: orderKey, beforeStatus: booking.status, afterStatus: bookingStatus,
-      paymentStatus: payment.status, requiresReview: payment.requiresReview === true, createdAt: now,
+      paymentStatus: payment.status, requiresReview: payment.requiresReview === true,
+      refundRequired: payment.refundRequired === true, autoCancelledLate: latePayLater, createdAt: now,
     }) },
     currentDocument: { exists: false },
   });
@@ -473,7 +528,10 @@ async function commitPayment(
         name: `${documentsRoot}/users/${order.userId}/notifications/vnpay_${safeOrderId}`,
         fields: encodeFields({
           ...notification,
-          ...(payment.requiresReview ? {
+          ...(latePayLater ? {
+            type: 'payment_review', title: 'Thanh toán đến sau thời hạn giữ lịch',
+            message: 'Thanh toán được ghi nhận sau khi lịch đã quá 15 phút kể từ giờ hẹn. Lịch đã tự động hủy; khoản tiền cần được quản trị viên đối soát và hoàn lại.',
+          } : payment.requiresReview ? {
             type: 'payment_review', title: 'Đã nhận kết quả thanh toán, cần đối soát',
             message: 'Thanh toán đã được ghi nhận. Trạng thái lịch hẹn được giữ nguyên để quản trị viên đối soát.',
           } : {}),
