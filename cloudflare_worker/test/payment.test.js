@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac, webcrypto } from 'node:crypto';
+import { createHmac, generateKeyPairSync, webcrypto } from 'node:crypto';
 import { test } from 'node:test';
 
 globalThis.crypto ||= webcrypto;
@@ -97,4 +97,180 @@ test('rejects unsigned IPN without changing payment state', async () => {
   );
   assert.deepEqual(await response.json(),
     { RspCode: '97', Message: 'Invalid signature' });
+});
+
+
+function firestoreFields(value) {
+  if (value instanceof Date) return { timestampValue: value.toISOString() };
+  if (value === null) return { nullValue: null };
+  if (typeof value === 'string') return { stringValue: value };
+  if (typeof value === 'boolean') return { booleanValue: value };
+  if (typeof value === 'number') return { integerValue: String(value) };
+  if (Array.isArray(value)) return { arrayValue: { values: value.map(firestoreFields) } };
+  return { mapValue: { fields: Object.fromEntries(Object.entries(value).map(([key, item]) => [key, firestoreFields(item)])) } };
+}
+
+test('Cloudflare free Cron cancels one overdue pay-later booking and atomically releases every slot', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const env = {
+    FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+      project_id: 'men-hair-booking',
+      client_email: 'cron-test@men-hair-booking.iam.gserviceaccount.com',
+      private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    }),
+  };
+  const now = new Date('2030-01-02T02:15:00.000Z');
+  const root = 'projects/men-hair-booking/databases/(default)/documents';
+  const bookingId = 'late-booking-1';
+  const bookingDocument = {
+    name: root + '/bookings/' + bookingId,
+    updateTime: '2030-01-02T02:14:59.000000Z',
+    fields: firestoreFields({
+      userId: 'customer-1',
+      barberId: 'barber-1',
+      salonId: 'salon_01',
+      salonName: 'Men Hair Center',
+      status: 'confirmed',
+      appointmentAt: new Date('2030-01-02T02:00:00.000Z'),
+      payment: { choice: 'pay_later', status: 'unpaid' },
+    }),
+  };
+  const slotDocuments = ['slot-1', 'slot-2', 'slot-3'].map((id, index) => ({
+    name: root + '/booking_slots/' + id,
+    updateTime: `2030-01-02T02:14:5${index}.000000Z`,
+    fields: firestoreFields({ bookingId, state: 'active' }),
+  }));
+  const guardDocument = {
+    name: root + '/employee_days/barber-1_2030-01-02',
+    updateTime: '2030-01-02T02:14:00.000000Z',
+    fields: firestoreFields({ version: 7 }),
+  };
+  const originalFetch = globalThis.fetch;
+  let committed;
+  let bookingQuery;
+  try {
+    globalThis.fetch = async (input, options = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      if (url.hostname === 'oauth2.googleapis.com') {
+        return Response.json({ access_token: 'cron-test-token', expires_in: 3600 });
+      }
+      if (url.hostname === 'firestore.googleapis.com' && url.pathname.endsWith(':runQuery')) {
+        const query = JSON.parse(options.body).structuredQuery;
+        const collection = query.from[0].collectionId;
+        if (collection === 'bookings') {
+          bookingQuery = query;
+          return Response.json([{ document: bookingDocument }]);
+        }
+        if (collection === 'booking_slots') {
+          return Response.json(slotDocuments.map((document) => ({ document })));
+        }
+      }
+      if (url.hostname === 'firestore.googleapis.com' && url.pathname.endsWith('/employee_days/barber-1_2030-01-02')) {
+        return Response.json(guardDocument);
+      }
+      if (url.hostname === 'firestore.googleapis.com' && url.pathname.endsWith(':commit')) {
+        committed = JSON.parse(options.body);
+        return Response.json({ commitTime: now.toISOString() });
+      }
+      throw new Error('Unexpected Cron test request: ' + url.href);
+    };
+
+    let scheduledTask;
+    await worker.scheduled(
+      { scheduledTime: now.getTime(), cron: '* * * * *' },
+      env,
+      { waitUntil(promise) { scheduledTask = promise; } },
+    );
+    const result = await scheduledTask;
+    assert.deepEqual(result, {
+      scanned: 1,
+      cancelled: 1,
+      bookingId,
+      releasedSlotCount: 3,
+    });
+
+    assert.equal(bookingQuery.limit, 1);
+    assert.equal(bookingQuery.orderBy[0].field.fieldPath, 'appointmentAt');
+    assert.equal(bookingQuery.orderBy[0].direction, 'ASCENDING');
+    const filters = bookingQuery.where.compositeFilter.filters;
+    assert.ok(filters.some((filter) => filter.fieldFilter?.field.fieldPath === 'status' &&
+      filter.fieldFilter.op === 'IN'));
+    assert.ok(filters.some((filter) => filter.fieldFilter?.field.fieldPath === 'payment.choice' &&
+      filter.fieldFilter.value.stringValue === 'pay_later'));
+    assert.ok(filters.some((filter) => filter.fieldFilter?.field.fieldPath === 'payment.status' &&
+      filter.fieldFilter.op === 'IN'));
+    assert.ok(filters.some((filter) => filter.fieldFilter?.field.fieldPath === 'appointmentAt' &&
+      filter.fieldFilter.op === 'LESS_THAN_OR_EQUAL'));
+
+    const writes = committed.writes;
+    const bookingWrite = writes.find((write) => write.update?.name.endsWith('/bookings/' + bookingId));
+    assert.equal(bookingWrite.update.fields.status.stringValue, 'cancelled');
+    assert.equal(bookingWrite.update.fields.cancellationReason.stringValue, 'late_arrival_timeout');
+    assert.equal(bookingWrite.update.fields.autoCancelled.booleanValue, true);
+    assert.deepEqual(bookingWrite.currentDocument, { updateTime: bookingDocument.updateTime });
+
+    const slotWrites = writes.filter((write) => write.update?.name.includes('/booking_slots/'));
+    assert.equal(slotWrites.length, 3);
+    assert.ok(slotWrites.every((write) =>
+      write.update.fields.state.stringValue === 'released' &&
+      write.update.fields.releaseReason.stringValue === 'late_arrival_timeout'));
+
+    const guardWrite = writes.find((write) => write.update?.name.endsWith('/employee_days/barber-1_2030-01-02'));
+    assert.equal(guardWrite.update.fields.version.integerValue, '8');
+    assert.deepEqual(guardWrite.currentDocument, { updateTime: guardDocument.updateTime });
+
+    const auditWrite = writes.find((write) => write.update?.name.endsWith('/audit_events/late_arrival_' + bookingId));
+    assert.equal(auditWrite.update.fields.action.stringValue, 'booking.auto_cancel_late_arrival');
+    const noticeWrite = writes.find((write) => write.update?.name.endsWith('/users/customer-1/notifications/late_arrival_' + bookingId));
+    assert.equal(noticeWrite.update.fields.type.stringValue, 'booking_cancelled');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Cloudflare Cron rechecks booking state and never cancels a prepaid or already-started booking', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const env = {
+    FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+      project_id: 'men-hair-booking',
+      client_email: 'cron-test@men-hair-booking.iam.gserviceaccount.com',
+      private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    }),
+  };
+  const originalFetch = globalThis.fetch;
+  let committed = false;
+  try {
+    globalThis.fetch = async (input, options = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      if (url.hostname === 'oauth2.googleapis.com') return Response.json({ access_token: 'cron-test-token-2', expires_in: 3600 });
+      if (url.hostname === 'firestore.googleapis.com' && url.pathname.endsWith(':runQuery')) {
+        return Response.json([{
+          document: {
+            name: 'projects/men-hair-booking/databases/(default)/documents/bookings/changed-booking',
+            updateTime: '2030-01-02T02:14:59.000000Z',
+            fields: firestoreFields({
+              status: 'in_service',
+              appointmentAt: new Date('2030-01-02T02:00:00.000Z'),
+              payment: { choice: 'pay_now', status: 'paid' },
+            }),
+          },
+        }]);
+      }
+      if (url.hostname === 'firestore.googleapis.com' && url.pathname.endsWith(':commit')) {
+        committed = true;
+        return Response.json({});
+      }
+      throw new Error('Unexpected Cron test request: ' + url.href);
+    };
+    let task;
+    await worker.scheduled(
+      { scheduledTime: Date.parse('2030-01-02T02:15:00.000Z'), cron: '* * * * *' },
+      env,
+      { waitUntil(promise) { task = promise; } },
+    );
+    assert.deepEqual(await task, { scanned: 1, cancelled: 0 });
+    assert.equal(committed, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

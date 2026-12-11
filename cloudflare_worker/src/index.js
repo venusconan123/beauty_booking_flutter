@@ -3,6 +3,7 @@ const VNPAY_URL = 'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html';
 const FIREBASE_SCOPE = 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/cloud-platform';
 
 let cachedGoogleToken;
+const LATE_ARRIVAL_GRACE_MS = 15 * 60 * 1000;
 
 export default {
   async fetch(request, env) {
@@ -31,6 +32,22 @@ export default {
       console.error(error?.stack || error);
       return cors(json({ message: 'Máy chủ thanh toán gặp lỗi.' }, 500));
     }
+  },
+
+  async scheduled(controller, env, ctx) {
+    const scheduledAt = Number.isFinite(controller?.scheduledTime)
+      ? new Date(controller.scheduledTime)
+      : new Date();
+    const task = expireLatePayLaterBooking(env, scheduledAt)
+      .then((result) => {
+        console.info('Late pay-later booking cleanup completed', result);
+        return result;
+      })
+      .catch((error) => {
+        console.error('Late pay-later booking cleanup failed', error?.stack || error);
+        throw error;
+      });
+    ctx.waitUntil(task);
   },
 };
 
@@ -411,6 +428,202 @@ async function queryBookingSlots(env, bookingId) {
   if (!response.ok) throw new Error('Firestore slot query failed: ' + await response.text());
   const rows = await response.json();
   return rows.filter((row) => row.document).map((row) => row.document);
+}
+
+
+export async function expireLatePayLaterBooking(env, now = new Date()) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT_JSON) throw new Error('Missing environment variable: FIREBASE_SERVICE_ACCOUNT_JSON');
+  const account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (account.project_id !== 'men-hair-booking') {
+    throw new Error('Late-arrival cleanup is restricted to the men-hair-booking Firebase project');
+  }
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new Error('Invalid scheduled time');
+
+  const token = await googleAccessToken(env);
+  const cutoff = new Date(now.getTime() - LATE_ARRIVAL_GRACE_MS);
+  const queryResponse = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' + encodeURIComponent(account.project_id) +
+      '/databases/(default)/documents:runQuery',
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'bookings' }],
+          where: {
+            compositeFilter: {
+              op: 'AND',
+              filters: [
+                { fieldFilter: {
+                  field: { fieldPath: 'status' },
+                  op: 'IN',
+                  value: { arrayValue: { values: [{ stringValue: 'pending' }, { stringValue: 'confirmed' }] } },
+                } },
+                { fieldFilter: {
+                  field: { fieldPath: 'payment.choice' },
+                  op: 'EQUAL',
+                  value: { stringValue: 'pay_later' },
+                } },
+                { fieldFilter: {
+                  field: { fieldPath: 'payment.status' },
+                  op: 'IN',
+                  value: { arrayValue: { values: [
+                    { stringValue: 'unpaid' }, { stringValue: 'pending' }, { stringValue: 'failed' },
+                  ] } },
+                } },
+                { fieldFilter: {
+                  field: { fieldPath: 'appointmentAt' },
+                  op: 'LESS_THAN_OR_EQUAL',
+                  value: { timestampValue: cutoff.toISOString() },
+                } },
+              ],
+            },
+          },
+          orderBy: [{ field: { fieldPath: 'appointmentAt' }, direction: 'ASCENDING' }],
+          // Workers Free allows 10 ms CPU per invocation. Process one booking
+          // per minute to keep the scheduled job small and predictable.
+          limit: 1,
+        },
+      }),
+    },
+  );
+  if (!queryResponse.ok) throw new Error('Firestore late-booking query failed: ' + await queryResponse.text());
+  const rows = await queryResponse.json();
+  const bookingDocument = rows.find((row) => row.document)?.document;
+  if (!bookingDocument) return { scanned: 0, cancelled: 0 };
+
+  const bookingId = String(bookingDocument.name || '').split('/').at(-1);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(bookingId)) throw new Error('Invalid late booking document path');
+  if (!bookingDocument.updateTime) throw new Error('Late booking is missing Firestore updateTime');
+
+  const booking = decodeFields(bookingDocument.fields || {});
+  const appointmentAt = booking.appointmentAt instanceof Date ? booking.appointmentAt.getTime() : NaN;
+  if (!['pending', 'confirmed'].includes(booking.status) ||
+      booking.payment?.choice !== 'pay_later' ||
+      !['unpaid', 'pending', 'failed'].includes(booking.payment?.status) ||
+      !Number.isFinite(appointmentAt) ||
+      appointmentAt + LATE_ARRIVAL_GRACE_MS > now.getTime()) {
+    return { scanned: 1, cancelled: 0 };
+  }
+
+  const slots = await queryBookingSlots(env, bookingId);
+  const toRelease = slots.filter((slot) => decodeFields(slot.fields || {}).state !== 'released');
+  const bookingName = bookingDocument.name;
+  const documentsRoot = bookingName.slice(0, bookingName.indexOf('/bookings/'));
+  const writes = [{
+    update: {
+      name: bookingName,
+      fields: encodeFields({
+        status: 'cancelled',
+        cancellationReason: 'late_arrival_timeout',
+        cancelledAt: now,
+        cancelledBy: 'system',
+        autoCancelled: true,
+        updatedAt: now,
+      }),
+    },
+    updateMask: { fieldPaths: [
+      'status', 'cancellationReason', 'cancelledAt', 'cancelledBy', 'autoCancelled', 'updatedAt',
+    ] },
+    currentDocument: { updateTime: bookingDocument.updateTime },
+  }];
+
+  for (const slot of toRelease) {
+    if (!slot.updateTime) throw new Error('Booking slot is missing Firestore updateTime');
+    writes.push({
+      update: {
+        name: slot.name,
+        fields: encodeFields({
+          state: 'released',
+          releasedAt: now,
+          releaseReason: 'late_arrival_timeout',
+        }),
+      },
+      updateMask: { fieldPaths: ['state', 'releasedAt', 'releaseReason'] },
+      currentDocument: { updateTime: slot.updateTime },
+    });
+  }
+
+  const safeBarberId = typeof booking.barberId === 'string' &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId);
+  if (safeBarberId) {
+    const dateKey = new Date(appointmentAt + 7 * 3600000).toISOString().slice(0, 10);
+    const guardPath = `employee_days/${booking.barberId}_${dateKey}`;
+    const guardDocument = await getDocument(env, guardPath);
+    const guardName = `${documentsRoot}/${guardPath}`;
+    const guardVersion = Number(decodeFields(guardDocument?.fields || {}).version || 0) + 1;
+    if (guardDocument) {
+      if (!guardDocument.updateTime) throw new Error('Employee-day guard is missing Firestore updateTime');
+      writes.push({
+        update: { name: guardName, fields: encodeFields({ version: guardVersion, updatedAt: now }) },
+        updateMask: { fieldPaths: ['version', 'updatedAt'] },
+        currentDocument: { updateTime: guardDocument.updateTime },
+      });
+    } else {
+      writes.push({
+        update: { name: guardName, fields: encodeFields({ version: guardVersion, updatedAt: now }) },
+        currentDocument: { exists: false },
+      });
+    }
+  }
+
+  writes.push({
+    update: {
+      name: `${documentsRoot}/audit_events/late_arrival_${bookingId}`,
+      fields: encodeFields({
+        action: 'booking.auto_cancel_late_arrival',
+        actorUid: 'system',
+        before: {
+          bookingId,
+          status: booking.status,
+          paymentChoice: booking.payment?.choice,
+          paymentStatus: booking.payment?.status,
+          appointmentAt: booking.appointmentAt,
+        },
+        after: {
+          bookingId,
+          status: 'cancelled',
+          cancellationReason: 'late_arrival_timeout',
+          releasedSlotCount: toRelease.length,
+        },
+        createdAt: now,
+      }),
+    },
+    currentDocument: { exists: false },
+  });
+
+  if (typeof booking.userId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(booking.userId)) {
+    const salonName = booking.salonName || 'salon';
+    writes.push({
+      update: {
+        name: `${documentsRoot}/users/${booking.userId}/notifications/late_arrival_${bookingId}`,
+        fields: encodeFields({
+          type: 'booking_cancelled',
+          title: 'Lịch hẹn đã tự động hủy',
+          message: 'Lịch hẹn tại ' + salonName +
+            ' đã tự động hủy vì bạn chưa đến trong vòng 15 phút sau giờ hẹn. Toàn bộ khung giờ đã được giải phóng để khách khác có thể đặt.',
+          bookingId,
+          salonId: booking.salonId || '',
+          createdAt: now,
+        }),
+      },
+      currentDocument: { exists: false },
+    });
+  }
+
+  const commitResponse = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' + encodeURIComponent(account.project_id) +
+      '/databases/(default)/documents:commit',
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ writes }),
+    },
+  );
+  if (!commitResponse.ok) {
+    throw new Error('Firestore late-booking commit failed: ' + await commitResponse.text());
+  }
+  return { scanned: 1, cancelled: 1, bookingId, releasedSlotCount: toRelease.length };
 }
 
 async function commitPayment(
