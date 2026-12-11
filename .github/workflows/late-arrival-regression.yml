@@ -5,6 +5,7 @@ on:
     branches:
       - feature/late-arrival-auto-cancel
       - feature/free-cloudflare-late-arrival-cron
+      - feature/combine-vnpay-expiry-cron
   pull_request:
     branches:
       - main
