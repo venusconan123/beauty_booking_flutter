@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/late-arrival-auto-cancel
+      - feature/free-cloudflare-late-arrival-cron
   pull_request:
     branches:
       - main
