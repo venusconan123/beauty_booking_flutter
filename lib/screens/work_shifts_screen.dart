@@ -142,6 +142,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
               ? rosterRepeat(selected, _month, weekdays, _today)
               : selected;
           return AlertDialog(
+            insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
             title: Text(
               preview == null
                   ? 'Phân ca / xếp nghỉ'
@@ -159,26 +160,14 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
                         'Tháng ${_month.month}/${_month.year} • ${sampleSalons.firstWhere((s) => s.id == _salonId).name}',
                       ),
                       const SizedBox(height: 12),
-                      DropdownButtonFormField<String>(
-                        initialValue: code,
-                        decoration: const InputDecoration(
-                          labelText: 'Ca làm / nghỉ',
-                        ),
-                        items: rosterShifts
-                            .map(
-                              (s) => DropdownMenuItem(
-                                value: s.code,
-                                child: Text(
-                                  '${s.code} • ${s.label}${s.start == null ? '' : ' ${rosterClock(s.start!)}–${rosterClock(s.end!)}'}',
-                                ),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (v) => change(() => code = v!),
+                      RosterShiftPicker(
+                        code: code,
+                        onChanged: (v) => change(() => code = v),
                       ),
                       if (code == 'T') ...[
                         DropdownButtonFormField<int>(
                           initialValue: start,
+                          isExpanded: true,
                           decoration: const InputDecoration(
                             labelText: 'Bắt đầu',
                           ),
@@ -193,6 +182,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
                         ),
                         DropdownButtonFormField<int>(
                           initialValue: end,
+                          isExpanded: true,
                           decoration: const InputDecoration(
                             labelText: 'Kết thúc',
                           ),
@@ -337,6 +327,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
     final action = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
         title: Text('${person.name} • $date'),
         content: SizedBox(
           width: 450,
@@ -457,6 +448,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
       builder: (context) {
         final theme = Theme.of(context);
         return AlertDialog(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
           title: const Text('Đổi 2 ca'),
           content: SizedBox(
             width: 440,
@@ -578,6 +570,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
           width: 108,
           child: DropdownButtonFormField<int>(
             initialValue: _month.month,
+            isExpanded: true,
             decoration: const InputDecoration(
               labelText: 'Tháng',
               isDense: true,
@@ -599,6 +592,7 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
           width: 120,
           child: DropdownButtonFormField<int>(
             initialValue: _month.year,
+            isExpanded: true,
             decoration: const InputDecoration(
               labelText: 'Năm',
               isDense: true,
@@ -653,9 +647,11 @@ class _WorkShiftsScreenState extends State<WorkShiftsScreen> {
                   children: [
                     Container(width: 9, height: 9, color: shift.color),
                     const SizedBox(width: 4),
-                    Text(
-                      '${shift.code}: ${shift.start == null ? shift.label : '${rosterClock(shift.start!)}–${rosterClock(shift.end!)}'}',
-                      style: const TextStyle(fontSize: 11),
+                    Flexible(
+                      child: Text(
+                        '${shift.code}: ${shift.start == null ? shift.label : '${rosterClock(shift.start!)}–${rosterClock(shift.end!)}'}',
+                        style: const TextStyle(fontSize: 11),
+                      ),
                     ),
                   ],
                 ),
