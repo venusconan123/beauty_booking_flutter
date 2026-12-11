@@ -37,6 +37,8 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
   DateTime _clockNow = DateTime.now();
   BookingHistorySection _selectedSection = BookingHistorySection.waiting;
   String? _selectedSalonId;
+  Stream<QuerySnapshot<Map<String, dynamic>>>? _bookingStream;
+  String? _bookingStreamUserId;
 
   @override
   void initState() {
@@ -829,10 +831,16 @@ class _BookingHistoryScreenState extends State<BookingHistoryScreen> {
       );
     }
 
-    final bookingStream = FirebaseFirestore.instance
-        .collection('bookings')
-        .where('userId', isEqualTo: user.uid)
-        .snapshots();
+    // Keep the Firestore subscription stable across countdown-driven rebuilds.
+    // Recreate it only when the authenticated user changes.
+    if (_bookingStream == null || _bookingStreamUserId != user.uid) {
+      _bookingStreamUserId = user.uid;
+      _bookingStream = FirebaseFirestore.instance
+          .collection('bookings')
+          .where('userId', isEqualTo: user.uid)
+          .snapshots();
+    }
+    final bookingStream = _bookingStream!;
 
     return _pageShell(
       child: Column(
