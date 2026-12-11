@@ -498,11 +498,21 @@ export async function expireLatePayLaterBooking(env, now = new Date()) {
 
   const booking = decodeFields(bookingDocument.fields || {});
   const appointmentAt = booking.appointmentAt instanceof Date ? booking.appointmentAt.getTime() : NaN;
-  if (!['pending', 'confirmed'].includes(booking.status) ||
-      booking.payment?.choice !== 'pay_later' ||
-      !['unpaid', 'pending', 'failed'].includes(booking.payment?.status) ||
-      !Number.isFinite(appointmentAt) ||
-      appointmentAt + LATE_ARRIVAL_GRACE_MS > now.getTime()) {
+  const skipReasons = [];
+  if (!['pending', 'confirmed'].includes(booking.status)) skipReasons.push('status');
+  if (booking.payment?.choice !== 'pay_later') skipReasons.push('payment_choice');
+  if (!['unpaid', 'pending', 'failed'].includes(booking.payment?.status)) skipReasons.push('payment_status');
+  if (!Number.isFinite(appointmentAt)) skipReasons.push('appointment_timestamp');
+  if (Number.isFinite(appointmentAt) && appointmentAt + LATE_ARRIVAL_GRACE_MS > now.getTime()) skipReasons.push('grace_period');
+  if (skipReasons.length) {
+    console.info('Late-arrival candidate skipped after recheck', {
+      skipReasons,
+      status: booking.status,
+      paymentChoice: booking.payment?.choice,
+      paymentStatus: booking.payment?.status,
+      appointmentAt: Number.isFinite(appointmentAt) ? new Date(appointmentAt).toISOString() : null,
+      scheduledAt: now.toISOString(),
+    });
     return { scanned: 1, cancelled: 0 };
   }
 
