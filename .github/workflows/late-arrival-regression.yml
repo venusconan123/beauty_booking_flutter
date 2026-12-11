@@ -6,6 +6,7 @@ on:
       - feature/late-arrival-auto-cancel
       - feature/free-cloudflare-late-arrival-cron
       - feature/combine-vnpay-expiry-cron
+      - chore/verify-cloudflare-worker-deploy
   pull_request:
     branches:
       - main
@@ -37,6 +38,9 @@ jobs:
         run: npm ci --prefix functions
       - name: Install Cloudflare Worker dependencies
         run: npm ci --prefix cloudflare_worker
+      - name: Verify Cloudflare Worker production bundle
+        working-directory: cloudflare_worker
+        run: npx wrangler deploy --dry-run
       - name: Run Firebase and Worker regression suites
         run: >-
           npx --yes firebase-tools@latest emulators:exec
