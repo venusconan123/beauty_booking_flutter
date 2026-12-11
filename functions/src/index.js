@@ -20,6 +20,8 @@ exports.setStaffAccountActive = onCall(runtime, handlers.setStaffAccountActive);
 exports.getBarberRatings = onCall(runtime, createReviewRatingHandlers(getFirestore(), getAuth()).getBarberRatings);
 const scheduling = createSchedulingHandlers(getFirestore(), getAuth());
 for (const [name, handler] of Object.entries(scheduling)) {
+  // Internal scheduler jobs are not public callable endpoints.
+  if (name === 'expireLatePayLaterBookings') continue;
   exports[name] = onCall(runtime, async (request) => {
     const started = Date.now();
     const trace = (stage, extra = {}) => {

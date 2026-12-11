@@ -78,7 +78,7 @@ class Query {
   }
   get() { return this.db.query(this); }
 }
-const operators = { '==': 'EQUAL', '>=': 'GREATER_THAN_OR_EQUAL', '<': 'LESS_THAN', '<=': 'LESS_THAN_OR_EQUAL', '>': 'GREATER_THAN' };
+const operators = { 'in': 'IN', '==': 'EQUAL', '>=': 'GREATER_THAN_OR_EQUAL', '<': 'LESS_THAN', '<=': 'LESS_THAN_OR_EQUAL', '>': 'GREATER_THAN' };
 const compare = (value, op, expected) => op === '==' ? value === expected : op === '>=' ? value >= expected :
   op === '<=' ? value <= expected : op === '<' ? value < expected : value > expected;
 
@@ -124,7 +124,7 @@ export class RestFirestore {
     const parts = query.path.split('/'), collectionId = parts.pop();
     const filters = query.filters.map(([field, op, value]) => {
       if (!operators[op]) throw new Error('Unsupported query');
-      return { fieldFilter: { field: { fieldPath: fieldPath([field]) }, op: operators[op], value: encodeValue(value) } };
+      return { fieldFilter: { field: { fieldPath: fieldPath(field.split('.')) }, op: operators[op], value: encodeValue(value) } };
     });
     const result = await this.rpc(`${parts.length ? '/' + parts.join('/') : ''}:runQuery`, {
       structuredQuery: { from: [{ collectionId }],

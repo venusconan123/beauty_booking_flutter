@@ -1,4 +1,4 @@
-import { handleScheduling, runVnpayExpiry } from './staff-scheduling.js';
+import { handleScheduling, runVnpayExpiry, runLateArrivalExpiry } from './staff-scheduling.js';
 const VNPAY_URL = 'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html';
 export const VNPAY_HOLD_MS = 3 * 60 * 1000;
 const FIREBASE_SCOPE = 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/cloud-platform';
@@ -7,9 +7,16 @@ let cachedGoogleToken;
 
 export default {
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(runVnpayExpiry(env, googleAccessToken).catch((error) => {
-      console.error('Scheduled VNPAY expiry failed', error?.stack || error);
-    }));
+    ctx.waitUntil(Promise.allSettled([
+      runVnpayExpiry(env, googleAccessToken).catch((error) => {
+        console.error('Scheduled VNPAY expiry failed', error?.stack || error);
+      }),
+      runLateArrivalExpiry(env, googleAccessToken).then(result => {
+        console.info('Late pay-later booking cleanup completed', result);
+      }).catch((error) => {
+        console.error('Scheduled late arrival expiry failed', error?.stack || error);
+      }),
+    ]));
   },
   async fetch(request, env) {
     if (request.method === 'OPTIONS') return cors(new Response(null, { status: 204 }));
@@ -59,17 +66,29 @@ export function payNowDeadlinePassed(booking, order, now) {
   return !deadlines.length || now.getTime() >= Math.min(...deadlines);
 }
 
+export function latePayLaterDeadlinePassed(booking, now) {
+  return ['pending', 'confirmed'].includes(booking.status) &&
+    booking.payment?.choice === 'pay_later' &&
+    ['unpaid', 'pending', 'failed'].includes(booking.payment?.status) &&
+    !booking.payment?.receipt && !booking.payment?.paidAt &&
+    !booking.startedAt && !booking.serviceStartedAt &&
+    booking.appointmentAt instanceof Date &&
+    Number.isFinite(booking.appointmentAt.getTime()) &&
+    now.getTime() >= booking.appointmentAt.getTime() + 15 * 60 * 1000;
+}
+
 export function paymentDisposition(booking, order, paymentStatus, now, hasSchedule) {
   const deadlinePassed = payNowDeadlinePassed(booking, order, now);
   const cancelPendingPayNow = deadlinePassed ||
     shouldCancelUnpaidVnpayBooking(booking, paymentStatus);
+  const latePayLater = latePayLaterDeadlinePassed(booking, now);
   const terminal = ['cancelled', 'completed'].includes(booking.status);
-  const requiresReview = paymentStatus === 'paid' && (terminal || !hasSchedule || deadlinePassed);
+  const requiresReview = paymentStatus === 'paid' && (terminal || !hasSchedule || deadlinePassed || latePayLater);
   const refundRequired = paymentStatus === 'paid' &&
-    (booking.status === 'cancelled' || deadlinePassed);
+    (booking.status === 'cancelled' || deadlinePassed || latePayLater);
   return {
-    deadlinePassed, cancelPendingPayNow, requiresReview, refundRequired,
-    bookingStatus: cancelPendingPayNow ? 'cancelled'
+    deadlinePassed, cancelPendingPayNow, latePayLater, requiresReview, refundRequired,
+    bookingStatus: cancelPendingPayNow || latePayLater ? 'cancelled'
       : hasSchedule ? bookingStatusAfterPayment(booking.status, paymentStatus) : booking.status,
   };
 }
@@ -126,6 +145,9 @@ async function createPayment(request, env) {
   }
 
   const now = new Date();
+  if (latePayLaterDeadlinePassed(booking, now)) {
+    return json({ message: 'Lịch thanh toán tại salon đã quá 15 phút kể từ giờ hẹn.' }, 410);
+  }
   const paymentChoice = booking.payment?.choice || 'pay_later';
   const storedExpiry = booking.payment?.expiresAt instanceof Date
     ? booking.payment.expiresAt : null;
@@ -284,7 +306,7 @@ export async function processVnpayResult(url, env) {
   if (!bookingDocument) return { code: '01', message: 'Booking not found', paid: false };
   const booking = decodeFields(bookingDocument.fields || {});
   const lateExpiredBooking = order.status === 'expired' &&
-      booking.status === 'cancelled' && booking.cancelReason === 'payment_timeout' &&
+      booking.status === 'cancelled' && ['payment_timeout', 'late_arrival_timeout'].includes(booking.cancelReason) &&
       booking.payment?.status === 'expired' && booking.payment?.orderId === orderId;
   const activePayment = order.status === 'pending' &&
       booking.payment?.status === 'pending' && booking.payment?.orderId === orderId;
@@ -504,7 +526,7 @@ async function commitPayment(
     /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId) &&
     booking.appointmentAt instanceof Date && Number.isFinite(booking.appointmentAt.getTime());
   const disposition = paymentDisposition(booking, order, payment.status, now, hasSchedule);
-  const { deadlinePassed, cancelPendingPayNow, bookingStatus } = disposition;
+  const { deadlinePassed, cancelPendingPayNow, latePayLater, bookingStatus } = disposition;
   if (disposition.requiresReview) payment.requiresReview = true;
   if (disposition.refundRequired) payment.refundRequired = true;
   let guardDocument;
@@ -525,6 +547,10 @@ async function commitPayment(
       bookingFields.expiredAt = now;
       bookingFieldPaths.push('expiredAt');
     }
+  }
+  if (latePayLater) {
+    Object.assign(bookingFields, { cancelReason: 'late_arrival_timeout', cancellationReason: 'late_arrival_timeout', cancelledAt: now, cancelledBy: 'system', autoCancelled: true });
+    bookingFieldPaths.push('cancelReason', 'cancellationReason', 'cancelledAt', 'cancelledBy', 'autoCancelled');
   }
   const writes = [
     {
@@ -559,7 +585,7 @@ async function commitPayment(
     ...(guardDocument ? { updateMask: { fieldPaths: ['version', 'updatedAt'] } } : {}),
     currentDocument: guardDocument ? { updateTime: guardDocument.updateTime } : { exists: false },
   });
-  if (cancelPendingPayNow) {
+  if (cancelPendingPayNow || latePayLater) {
     const slots = await queryDocuments(env, 'booking_slots', 'bookingId', order.bookingId);
     for (const slot of slots) {
       if (decodeFields(slot.fields || {}).state === 'released') continue;
@@ -581,7 +607,11 @@ async function commitPayment(
     currentDocument: { exists: false },
   });
   const notification = paymentNotification(booking, payment.status);
-  const cancellationNotification = cancelPendingPayNow ? {
+  const cancellationNotification = latePayLater ? {
+    type: 'booking_cancelled', title: 'Lịch hẹn đã tự động hủy',
+    message: 'Lịch hẹn đã quá 15 phút. Khung giờ đã được giải phóng.',
+    salonId: booking.salonId || '', salonName: booking.salonName || '',
+  } : cancelPendingPayNow ? {
     type: deadlinePassed ? 'booking_payment_expired' : 'booking_cancelled',
     title: deadlinePassed ? 'Lịch hẹn đã hủy do hết thời gian thanh toán' : 'Đặt lịch đã hủy',
     message: deadlinePassed

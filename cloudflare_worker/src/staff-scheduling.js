@@ -101,3 +101,10 @@ export async function runVnpayExpiry(env, tokenProvider) {
   const scheduling = schedulingModule.createSchedulingHandlers(db, null);
   return scheduling.expirePendingVnpayBookings();
 }
+
+export async function runLateArrivalExpiry(env, tokenProvider) {
+  const account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON || '{}');
+  if (account.project_id !== PROJECT) throw new Error('Invalid Firebase project for late-arrival cleanup');
+  const db = new RestFirestore({ projectId: PROJECT, tokenProvider: () => tokenProvider(env) });
+  return schedulingModule.createSchedulingHandlers(db, null).expireLatePayLaterBookings();
+}

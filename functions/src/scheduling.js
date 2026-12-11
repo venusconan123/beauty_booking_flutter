@@ -13,6 +13,7 @@ const SALONS = {
 const OFFSET = 7 * 3600000;
 const DAY = 86400000;
 const VNPAY_HOLD_MS = 3 * 60 * 1000;
+const LATE_ARRIVAL_GRACE_MS = 15 * 60 * 1000;
 const fail = (code, message) => { throw new HttpsError(code, message); };
 function id(value) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value)) fail('invalid-argument', 'Mã định danh không hợp lệ.');
@@ -833,6 +834,86 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
     const ratings = new Map((await employeeRatings(db, activeProfiles.map(s => s.id))).map(r => [r.employeeId, r]));
     return { employees: activeProfiles.map(s => ({ ...s.data(), ...ratings.get(s.id), id: s.id })) };
   }
+  // Independent no-show cleanup. The original VNPay expiry handlers are unchanged.
+  async function expireLatePayLaterBookings() {
+    const cutoff = clock() - LATE_ARRIVAL_GRACE_MS;
+    const candidates = await db.collection('bookings')
+      .where('status', 'in', ['pending', 'confirmed'])
+      .where('payment.choice', '==', 'pay_later')
+      .where('payment.status', 'in', ['unpaid', 'pending', 'failed'])
+      .where('appointmentAt', '<=', Timestamp.fromMillis(cutoff))
+      .limit(5).get();
+    let cancelled = 0, failed = 0;
+    for (const candidate of candidates.docs) {
+      try {
+        const changed = await db.runTransaction(async (tx) => {
+          const ref = db.doc('bookings/' + id(candidate.id));
+          const snapshot = await tx.get(ref);
+          if (!snapshot.exists) return false;
+          const booking = snapshot.data();
+          const start = milliseconds(booking.appointmentAt);
+          if (!['pending', 'confirmed'].includes(booking.status) ||
+              booking.payment?.choice !== 'pay_later' ||
+              !['unpaid', 'pending', 'failed'].includes(booking.payment?.status) ||
+              booking.payment?.receipt || booking.payment?.paidAt ||
+              booking.startedAt || booking.serviceStartedAt ||
+              start === null || start + LATE_ARRIVAL_GRACE_MS > clock()) return false;
+          const orderId = booking.payment?.orderId;
+          if (orderId != null && (typeof orderId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(orderId))) {
+            throw new Error('Invalid payment order reference');
+          }
+          const orderRef = orderId ? db.doc('payment_orders/' + orderId) : null;
+          const guard = typeof booking.barberId === 'string' &&
+              /^[A-Za-z0-9_-]{1,128}$/.test(booking.barberId)
+            ? db.doc('employee_days/' + booking.barberId + '_' + dateKey(start)) : null;
+          const [slots, order, guardSnapshot] = await Promise.all([
+            tx.get(db.collection('booking_slots').where('bookingId', '==', ref.id)),
+            orderRef ? tx.get(orderRef) : Promise.resolve(null),
+            guard ? tx.get(guard) : Promise.resolve(null),
+          ]);
+          if (order?.exists && order.data().status === 'paid') return false;
+          const stamp = FieldValue.serverTimestamp();
+          const reason = 'late_arrival_timeout';
+          const release = slots.docs.filter(slot => slot.data().state !== 'released');
+          tx.update(ref, {
+            status: 'cancelled', cancelReason: reason, cancellationReason: reason,
+            cancelledAt: stamp, cancelledBy: 'system', autoCancelled: true, updatedAt: stamp,
+            ...(booking.payment.status === 'pending' ? {
+              'payment.status': 'expired', 'payment.expiredAt': stamp,
+            } : {}),
+          });
+          for (const slot of release) tx.update(slot.ref, {
+            state: 'released', releasedAt: stamp, releaseReason: reason,
+          });
+          if (order?.exists && order.data().status === 'pending') {
+            tx.update(orderRef, { status: 'expired', expiredAt: stamp, updatedAt: stamp });
+          }
+          if (guard) tx.set(guard, {
+            version: Number(guardSnapshot?.data()?.version || 0) + 1, updatedAt: stamp,
+          }, { merge: true });
+          if (typeof booking.userId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(booking.userId)) {
+            tx.create(db.doc('users/' + booking.userId + '/notifications/late_arrival_' + ref.id), {
+              type: 'booking_cancelled', title: 'Lịch hẹn đã tự động hủy',
+              message: 'Lịch hẹn tại ' + (booking.salonName || 'salon') +
+                ' đã tự động hủy vì bạn chưa đến trong vòng 15 phút sau giờ hẹn. Khung giờ đã được giải phóng.',
+              bookingId: ref.id, salonId: booking.salonId || '', salonName: booking.salonName || '',
+              createdAt: stamp,
+            });
+          }
+          audit(tx, 'booking.auto_cancel_late_arrival', 'system',
+            { bookingId: ref.id, status: booking.status, paymentStatus: booking.payment.status },
+            { bookingId: ref.id, status: 'cancelled', cancelReason: reason, releasedSlotCount: release.length });
+          return true;
+        });
+        if (changed) cancelled++;
+      } catch (error) {
+        failed++;
+        console.error('Late pay-later booking cleanup failed', candidate.id, error?.stack || error);
+      }
+    }
+    return { scanned: candidates.size, cancelled, failed };
+  }
+
   async function releaseStaleSlots(request) {
     const user = await identity(request, true); const salonId = request.data?.salonId;
     if (!SALONS[salonId]) fail('invalid-argument', 'Chi nhánh không hợp lệ.');
@@ -850,6 +931,6 @@ function createSchedulingHandlers(db, auth, { clock = () => Date.now() } = {}) {
       return { count: release.length };
     });
   }
-  return { saveRoster, saveShifts, cancelShift, swapShifts, swapShiftHours: swapShifts, createBooking, updateBookingServices, changeBookingStatus, recordBookingPayment, getAvailability, listBookableStaff, releaseStaleSlots, expirePendingVnpayBooking, expirePendingVnpayBookings };
+  return { saveRoster, saveShifts, cancelShift, swapShifts, swapShiftHours: swapShifts, createBooking, updateBookingServices, changeBookingStatus, recordBookingPayment, getAvailability, listBookableStaff, releaseStaleSlots, expirePendingVnpayBooking, expirePendingVnpayBookings, expireLatePayLaterBookings };
 }
 module.exports = { createSchedulingHandlers, dateKey, dayStart };
