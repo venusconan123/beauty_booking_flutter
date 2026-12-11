@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import '../lib/widgets/admin_editor_dialog.dart';
+import 'package:men_hair_booking/widgets/admin_editor_dialog.dart';
 
 class _TrackingController extends TextEditingController {
   bool disposed = false;
