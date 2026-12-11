@@ -3,6 +3,7 @@ const { initializeApp } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 const { getAuth } = require('firebase-admin/auth');
 const { onCall } = require('firebase-functions/v2/https');
+const { onSchedule } = require('firebase-functions/v2/scheduler');
 const { createStaffHandlers } = require('./staff');
 const { createSchedulingHandlers } = require('./scheduling');
 const { createReviewRatingHandlers } = require('./review_ratings');
@@ -18,7 +19,20 @@ exports.linkStaffAccount = onCall(runtime, handlers.linkStaffAccount);
 exports.createStaffAccount = onCall(runtime, handlers.createStaffAccount);
 exports.setStaffAccountActive = onCall(runtime, handlers.setStaffAccountActive);
 exports.getBarberRatings = onCall(runtime, createReviewRatingHandlers(getFirestore(), getAuth()).getBarberRatings);
-const scheduling = createSchedulingHandlers(getFirestore(), getAuth());
+const schedulingHandlers = createSchedulingHandlers(getFirestore(), getAuth());
+const { expireLatePayLaterBookings, ...scheduling } = schedulingHandlers;
+exports.autoCancelLatePayLaterBookings = onSchedule({
+  schedule: 'every 1 minutes',
+  timeZone: 'Asia/Ho_Chi_Minh',
+  region: runtime.region,
+  maxInstances: 1,
+  memory: '256MiB',
+  timeoutSeconds: 120,
+}, async () => {
+  const result = await expireLatePayLaterBookings();
+  console.info('Late pay-later booking cleanup completed', result);
+  return result;
+});
 for (const [name, handler] of Object.entries(scheduling)) {
   exports[name] = onCall(runtime, async (request) => {
     const started = Date.now();

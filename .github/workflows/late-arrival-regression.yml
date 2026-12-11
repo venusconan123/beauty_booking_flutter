@@ -1,0 +1,44 @@
+name: Late-arrival booking regression tests
+
+on:
+  push:
+    branches:
+      - feature/late-arrival-auto-cancel
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  firebase-emulator-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            functions/package-lock.json
+            cloudflare_worker/package-lock.json
+      - name: Set up Java for Firebase Emulator
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Install Firebase Functions dependencies
+        run: npm ci --prefix functions
+      - name: Install Cloudflare Worker dependencies
+        run: npm ci --prefix cloudflare_worker
+      - name: Run Firebase and Worker regression suites
+        run: >-
+          npx --yes firebase-tools@latest emulators:exec
+          --project demo-men-hair-booking
+          --config firebase.test.json
+          --only auth,firestore,functions
+          "npm --prefix functions test && node --test cloudflare_worker/test/firestore-rest.test.js cloudflare_worker/test/payment.test.js cloudflare_worker/test/scheduling-security.test.js"

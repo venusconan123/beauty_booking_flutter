@@ -36,6 +36,84 @@ function booking(employeeId, date = d1, minute = 540, extra = {}) {
 }
 const readShift = (id) => db.doc(`work_shifts/${id}`).get();
 
+
+test('late pay-later booking: cancels at 15 minutes and releases every reserved slot', async () => {
+  const e = await employee(); await shift(e, d1);
+  const start = dayStart(d1) + 540 * 60000;
+  let now = dayStart(d1);
+  const flow = createSchedulingHandlers(db, auth, { clock: () => now });
+  const created = await flow.createBooking(customer(booking(e, d1, 540, {
+    serviceIds: ['s2-cut', 's2-wash'],
+  })));
+  const ref = db.doc('bookings/' + created.bookingId);
+  // Legacy pay-later rows may still be pending; the cleanup covers both states.
+  await ref.update({ status: 'pending' });
+  const booked = (await ref.get()).data();
+  assert.equal(booked.totalDurationMinutes, 50);
+  assert.equal(booked.slotIds.length, 2);
+  for (const slotId of booked.slotIds) assert.equal((await db.doc('booking_slots/' + slotId).get()).data().state, 'active');
+
+  now = start + 15 * 60000 - 1;
+  await flow.expireLatePayLaterBookings();
+  assert.equal((await ref.get()).data().status, 'pending');
+
+  now = start + 15 * 60000;
+  await flow.expireLatePayLaterBookings();
+  const cancelled = (await ref.get()).data();
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.autoCancelled, true);
+  assert.equal(cancelled.cancellationReason, 'late_arrival_timeout');
+  for (const slotId of booked.slotIds) {
+    const slot = (await db.doc('booking_slots/' + slotId).get()).data();
+    assert.equal(slot.state, 'released');
+    assert.equal(slot.releaseReason, 'late_arrival_timeout');
+  }
+  assert.equal((await db.doc('users/s2-customer/notifications/late_arrival_' + created.bookingId).get()).exists, true);
+
+  const availability = await flow.getAvailability(customer({
+    salonId: 'salon_01', dateKey: d1, serviceIds: ['s2-cut'], barberId: e,
+  }));
+  assert.ok(availability.slots.some((slot) => slot.time === '09:30' && slot.employeeIds.includes(e)),
+    'a shorter 30-minute booking must be able to use the released part of the former 50-minute reservation');
+  await flow.expireLatePayLaterBookings();
+});
+
+test('late-arrival cleanup preserves prepaid and already-started bookings, and rejects a late unpaid arrival', async () => {
+  const e = await employee(); await shift(e, d1);
+  let now = dayStart(d1);
+  const flow = createSchedulingHandlers(db, auth, { clock: () => now });
+  const prepaid = await flow.createBooking(customer(booking(e, d1, 540, { paymentChoice: 'pay_now' })));
+  const prepaidRef = db.doc('bookings/' + prepaid.bookingId);
+  await prepaidRef.update({ status: 'confirmed', 'payment.status': 'paid' });
+
+  const staff = await staffFixture(e);
+  const arrived = await flow.createBooking(customer(booking(e, d1, 600)));
+  now = dayStart(d1) + 605 * 60000;
+  await flow.changeBookingStatus(request(staff, { bookingId: arrived.bookingId, status: 'in_service' }));
+  now = dayStart(d1) + 615 * 60000;
+  await flow.expireLatePayLaterBookings();
+  assert.equal((await prepaidRef.get()).data().status, 'confirmed');
+  assert.equal((await db.doc('bookings/' + arrived.bookingId).get()).data().status, 'in_service');
+
+  const late = await flow.createBooking(customer(booking(e, d1, 660)));
+  now = dayStart(d1) + 676 * 60000;
+  await denied(flow.changeBookingStatus(request(staff, { bookingId: late.bookingId, status: 'in_service' })), 'failed-precondition');
+  await flow.expireLatePayLaterBookings();
+  assert.equal((await db.doc('bookings/' + late.bookingId).get()).data().status, 'cancelled');
+
+  // A prepaid customer can still begin service after the same 15-minute mark.
+  const paidEmployee = await employee(); await shift(paidEmployee, d1);
+  const paidStaff = await staffFixture(paidEmployee);
+  const paidLate = await flow.createBooking(customer(booking(paidEmployee, d1, 780, { paymentChoice: 'pay_now' })));
+  const paidRef = db.doc('bookings/' + paidLate.bookingId);
+  await paidRef.update({ status: 'confirmed', 'payment.status': 'paid' });
+  now = dayStart(d1) + 796 * 60000;
+  const paidCleanup = await flow.expireLatePayLaterBookings();
+  assert.equal(paidCleanup.cancelled, 0);
+  await flow.changeBookingStatus(request(paidStaff, { bookingId: paidLate.bookingId, status: 'in_service' }));
+  assert.equal((await paidRef.get()).data().status, 'in_service');
+});
+
 test('admin receipt: completed/unpaid only, exact amount, atomic receipt and no duplicated collection', async () => {
   const employeeId = await employee();
   const bookingId = `payment-test-${++n}`;
@@ -256,7 +334,8 @@ test('staff lifecycle: foreign assignment and unpaid pay-now cannot start; concu
   const a = await handlers.createBooking(customer(booking(e)));
   const b = await handlers.createBooking(customer(booking(e, d1, 600)));
   const unpaid = await handlers.createBooking(customer(booking(e, d1, 660, { paymentChoice: 'pay_now' })));
-  const current = createSchedulingHandlers(db, auth, { clock: () => dayStart(d1) + 720 * 60000 });
+  // Keep this concurrency fixture within the pay-later 15-minute arrival grace period.
+  const current = createSchedulingHandlers(db, auth, { clock: () => dayStart(d1) + 550 * 60000 });
   await denied(current.changeBookingStatus(request(otherUid, { bookingId: a.bookingId, status: 'in_service' })), 'permission-denied');
   await denied(current.changeBookingStatus(request(uid, { bookingId: unpaid.bookingId, status: 'in_service' })), 'failed-precondition');
   const results = await Promise.allSettled([a, b].map(row => current.changeBookingStatus(request(uid,
@@ -894,5 +973,36 @@ test('signed Worker callbacks share guards, survive cancellation races and never
       if (state === 'parallel-cancel') assert.ok(['confirmed', 'cancelled'].includes(recordedStatus));
       else assert.equal(recordedStatus, after.status);
     }
+
+    const lateEmployee = await employee(); await shift(lateEmployee, d1);
+    const lateBooking = await handlers.createBooking(customer(booking(lateEmployee, d1, 540)));
+    const lateBookingRef = db.doc('bookings/' + lateBooking.bookingId);
+    const lateOrderId = 'late-callback-' + (++n);
+    await lateBookingRef.update({
+      appointmentAt: Timestamp.fromMillis(Date.now() - 20 * 60000),
+      status: 'confirmed',
+      'payment.status': 'pending',
+      'payment.orderId': lateOrderId,
+    });
+    const lateOrderRef = db.doc('payment_orders/' + lateOrderId);
+    await lateOrderRef.set({ bookingId: lateBooking.bookingId, userId: 's2-customer', amount: 80000, status: 'pending' });
+    const lateParams = { vnp_TmnCode: fixture.VNP_TMN_CODE, vnp_TxnRef: lateOrderId,
+      vnp_Amount: '8000000', vnp_ResponseCode: '00', vnp_TransactionStatus: '00' };
+    const lateQuery = sortedQuery(lateParams);
+    const lateSignature = lateQuery + '&vnp_SecureHash=' + await hmacSha512(fixture.VNP_HASH_SECRET, lateQuery);
+    const lateResult = await processVnpayResult(new URL('https://fixture.invalid/vnpay-ipn?' + lateSignature), fixture);
+    assert.equal(lateResult.code, '00');
+    const lateSaved = (await lateBookingRef.get()).data();
+    assert.equal(lateSaved.status, 'cancelled');
+    assert.equal(lateSaved.payment.status, 'paid');
+    assert.equal(lateSaved.payment.requiresReview, true);
+    assert.equal(lateSaved.payment.refundRequired, true);
+    assert.equal(lateSaved.cancellationReason, 'late_arrival_timeout');
+    const lateSlots = await db.collection('booking_slots').where('bookingId', '==', lateBooking.bookingId).get();
+    assert.ok(lateSlots.size > 0);
+    assert.ok(lateSlots.docs.every((slot) => slot.data().state === 'released'));
+    const lateNotice = await db.doc('users/s2-customer/notifications/vnpay_' + lateOrderId).get();
+    assert.equal(lateNotice.exists, true);
+    assert.equal(lateNotice.data().type, 'payment_review');
   } finally { globalThis.fetch = originalFetch; }
 });
